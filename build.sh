@@ -37,5 +37,16 @@ cat > "${APP_NAME}.app/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
+# Sign with the hardened runtime and the Apple Events entitlement. Without
+# com.apple.security.automation.apple-events, macOS refuses to prompt for
+# Safari Automation access. Set CODESIGN_IDENTITY to a Developer ID or
+# Apple Development identity; defaults to ad-hoc ("-").
+echo "Signing ${APP_NAME}.app..."
+codesign --force --options runtime \
+    --entitlements "${APP_NAME}.entitlements" \
+    --sign "${CODESIGN_IDENTITY:--}" \
+    "${APP_NAME}.app"
+codesign --verify --strict --verbose=2 "${APP_NAME}.app"
+
 echo "Built ${APP_NAME}.app successfully!"
 echo "Run: open ${APP_NAME}.app"

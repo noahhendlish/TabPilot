@@ -44,6 +44,13 @@ class Tabpilot < Formula
       </dict>
       </plist>
     XML
+
+    # Sign last, after Info.plist exists. Hardened runtime + Apple Events
+    # entitlement let macOS prompt for Safari Automation access. Ad-hoc
+    # signed because Homebrew builds have no Developer ID identity.
+    system "codesign", "--force", "--options", "runtime",
+           "--entitlements", "TabPilot.entitlements",
+           "--sign", "-", prefix/"TabPilot.app"
   end
 
   def caveats
