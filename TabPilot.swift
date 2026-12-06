@@ -321,18 +321,18 @@ enum TabHistoryStore {
     static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tabpilot")
     static let file = dir.appendingPathComponent("tab_history.json")
 
-    static func load() -> TabHistory {
-        guard let data = try? Data(contentsOf: file),
+    static func load(from url: URL = file) -> TabHistory {
+        guard let data = try? Data(contentsOf: url),
               let history = try? JSONDecoder.iso8601.decode(TabHistory.self, from: data) else {
             return TabHistory(firstSeen: [:], lastSeen: [:])
         }
         return history
     }
 
-    static func save(_ history: TabHistory) {
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    static func save(_ history: TabHistory, to url: URL = file) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONEncoder.iso8601.encode(history) {
-            try? data.write(to: file, options: .atomic)
+            try? data.write(to: url, options: .atomic)
         }
     }
 }
@@ -387,16 +387,27 @@ class SafariScanner {
         return grouped.sorted { $0.value.count > $1.value.count }
     }
 
-    init() {
-        self.history = TabHistoryStore.load()
-        scanAllTabs()
-        startPolling()
+    /// Where history is saved. Tests pass a temporary file.
+    let historyFile: URL
+
+    /// `startScanning: false` creates a scanner that never runs AppleScript (for tests).
+    init(startScanning: Bool = true, historyFile: URL = TabHistoryStore.file) {
+        self.historyFile = historyFile
+        self.history = TabHistoryStore.load(from: historyFile)
         // History saves are throttled to once a minute; write the latest times when the app quits.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                queue: .main) { [weak self] _ in
-            guard let self else { return }
-            TabHistoryStore.save(self.history)
+            self?.flushHistory()
         }
+        guard startScanning else { return }
+        scanAllTabs()
+        startPolling()
+    }
+
+    /// Writes history now, regardless of the once-a-minute throttle.
+    func flushHistory() {
+        TabHistoryStore.save(history, to: historyFile)
+        lastHistorySave = Date()
     }
 
     deinit {
@@ -433,8 +444,10 @@ class SafariScanner {
         }
     }
 
-    /// AppleScript that returns one "window<TAB>tab<TAB>url<TAB>title" line per tab. Read-only.
+    /// AppleScript that returns one "window<TAB>tab<TAB>url<TAB>title" line per tab. Read-only. Returns ""
+    /// without launching Safari when it is not running (a `tell` block would otherwise start it every 5 s).
     static let scanScript = """
+        if application "Safari" is not running then return ""
         tell application "Safari"
             set tabData to {}
             set winCount to count of windows
@@ -459,29 +472,56 @@ class SafariScanner {
         return (result.map { $0.stringValue ?? "" }, message)
     }
 
+    /// What to do with a finished scan.
+    enum ScanDecision: Equatable {
+        /// The script failed. Keep the current list and show the error.
+        case failed
+        /// TabPilot closed tabs while the scan ran, so its positions are out of date. Discard and rescan.
+        case stale
+        /// Safari returned text with no readable tab line. Keep the current list rather than empty it.
+        case unreadable
+        /// Publish the scan. An empty result is published only when Safari really returned nothing
+        /// (no windows, or Safari not running).
+        case publish
+    }
+
+    static func decide(output: String?, generation: Int, currentGeneration: Int, parsedCount: Int) -> ScanDecision {
+        guard let raw = output else { return .failed }
+        guard generation == currentGeneration else { return .stale }
+        if parsedCount == 0 && !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .unreadable }
+        return .publish
+    }
+
     private func finishScan(output: String?, errorMessage: String, generation: Int) {
         isScanning = false
-        guard let raw = output else {
+        let now = Date()
+        // Parse into a copy: history changes only if the scan is published.
+        var nextHistory = history
+        let newTabs = output.map { Self.parseTabs($0, now: now, history: &nextHistory) } ?? []
+        switch Self.decide(output: output, generation: generation, currentGeneration: mutationGeneration,
+                           parsedCount: newTabs.count) {
+        case .failed:
             if errorMessage.contains("not allowed") || errorMessage.contains("permission") {
                 lastScanError = "Automation permission denied. Go to System Settings > Privacy & Security > Automation and enable Safari for this app."
             } else {
                 lastScanError = "Safari scan failed: \(errorMessage)"
             }
             return
-        }
-        if lastScanError != nil { lastScanError = nil }
-        // Tabs were closed while this scan ran: its positions are out of date. Scan again.
-        guard generation == mutationGeneration else {
+        case .stale:
             scanAllTabs()
             return
+        case .unreadable:
+            lastScanError = "Safari returned tab data TabPilot could not read. Showing the last list."
+            return
+        case .publish:
+            break
         }
-        let now = Date()
-        let newTabs = Self.parseTabs(raw, now: now, history: &history)
+        if lastScanError != nil { lastScanError = nil }
+        history = nextHistory
         // Publish only real changes. Assigning an equal list still notifies observers and redraws the UI.
         if !SafariTab.sameContent(newTabs, tabs) { tabs = newTabs }
         if now.timeIntervalSince(lastHistorySave) >= 60 {
-            TabHistoryStore.save(history)
-            lastHistorySave = now
+            flushHistory()
         }
     }
 

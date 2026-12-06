@@ -129,5 +129,30 @@ let guarded = SafariScanner.guardedScript(tab(#"https://x.example/?q="1""#, 2, 3
 check(guarded.contains(#"is "https://x.example/?q=\"1\"" then"#), "close and switch check the tab's URL first")
 check(guarded.contains("(count of tabs of window 2) >= 3"), "close and switch check the position exists")
 
+// Scan outcomes: failures, stale scans, and unreadable output never replace the current list.
+check(SafariScanner.decide(output: nil, generation: 1, currentGeneration: 1, parsedCount: 0) == .failed, "a failed script is not published")
+check(SafariScanner.decide(output: "1\t1\thttps://a.example/\tA", generation: 1, currentGeneration: 2, parsedCount: 1) == .stale,
+      "a scan that started before tabs were closed is discarded")
+check(SafariScanner.decide(output: "garbled", generation: 3, currentGeneration: 3, parsedCount: 0) == .unreadable,
+      "output with no readable tab is not published as an empty list")
+check(SafariScanner.decide(output: "", generation: 3, currentGeneration: 3, parsedCount: 0) == .publish,
+      "an empty result from Safari (no windows, or not running) is published")
+check(SafariScanner.decide(output: "1\t1\thttps://a.example/\tA", generation: 3, currentGeneration: 3, parsedCount: 1) == .publish,
+      "a current scan is published")
+check(SafariScanner.scanScript.hasPrefix("if application \"Safari\" is not running then return \"\""),
+      "the scan does not launch Safari")
+
+// Quitting writes history even inside the once-a-minute throttle.
+do {
+    let historyFile = FileManager.default.temporaryDirectory.appendingPathComponent("history-\(UUID().uuidString).json")
+    let quiet = SafariScanner(startScanning: false, historyFile: historyFile)
+    quiet.history.lastSeen["https://flush.example/"] = Date(timeIntervalSince1970: 42)
+    NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+    let flushed = (try? Data(contentsOf: historyFile)).flatMap { try? JSONDecoder.iso8601.decode(TabHistory.self, from: $0) }
+    check(flushed?.lastSeen["https://flush.example/"] == Date(timeIntervalSince1970: 42), "history is written when the app quits")
+    check(quiet.tabs.isEmpty && !quiet.isScanning, "a test scanner never runs AppleScript")
+    try? FileManager.default.removeItem(at: historyFile)
+}
+
 print("Passed: \(passed), Failed: \(failed)")
 exit(failed == 0 ? 0 : 1)
