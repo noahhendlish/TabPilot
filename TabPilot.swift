@@ -245,6 +245,14 @@ struct SafariTab: Identifiable, Hashable {
 
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
     static func == (lhs: SafariTab, rhs: SafariTab) -> Bool { lhs.id == rhs.id }
+
+    /// Equality above compares positions only (`id`). This compares everything a scan reports, so a tab
+    /// that navigated to a new URL or title in the same position counts as a change.
+    static func sameContent(_ a: [SafariTab], _ b: [SafariTab]) -> Bool {
+        a.count == b.count && zip(a, b).allSatisfy {
+            $0.id == $1.id && $0.url == $1.url && $0.title == $1.title && $0.firstSeen == $1.firstSeen
+        }
+    }
 }
 
 enum AgeCategory: String, CaseIterable {
@@ -383,6 +391,12 @@ class SafariScanner {
         self.history = TabHistoryStore.load()
         scanAllTabs()
         startPolling()
+        // History saves are throttled to once a minute; write the latest times when the app quits.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
+                                               queue: .main) { [weak self] _ in
+            guard let self else { return }
+            TabHistoryStore.save(self.history)
+        }
     }
 
     deinit {
@@ -396,109 +410,158 @@ class SafariScanner {
         }
     }
 
+    /// Every AppleScript call (scan, switch, close) runs on this serial queue, never on the main thread.
+    /// NSAppleScript is not safe to use from several threads at once, and a scan of ~500 tabs takes 1-2 s.
+    private static let scriptQueue = DispatchQueue(label: "TabPilot.safari", qos: .userInitiated)
+    /// History is written at most once a minute. Scans run every few seconds.
+    private var lastHistorySave = Date.distantPast
+    /// Incremented when TabPilot closes tabs. A scan that started before then reports stale positions,
+    /// so its result is dropped.
+    private var mutationGeneration = 0
+
+    /// Reads every tab's URL and title from Safari off the main thread, then publishes the result on the
+    /// main thread. A scan requested while one runs is skipped.
     func scanAllTabs() {
+        guard !isScanning else { return }
         isScanning = true
-        lastScanError = nil
+        let generation = mutationGeneration
+        Self.scriptQueue.async {
+            let (output, errorMessage) = SafariScanner.run(SafariScanner.scanScript)
+            DispatchQueue.main.async { [weak self] in
+                self?.finishScan(output: output, errorMessage: errorMessage, generation: generation)
+            }
+        }
+    }
 
-        // Bulk read all tab URLs and titles via AppleScript
-        let script = NSAppleScript(source: """
-            tell application "Safari"
-                set tabData to {}
-                set winCount to count of windows
-                repeat with w from 1 to winCount
-                    set tabCount to count of tabs of window w
-                    repeat with t from 1 to tabCount
-                        set tabURL to URL of tab t of window w
-                        set tabName to name of tab t of window w
-                        set end of tabData to (w as text) & "\\t" & (t as text) & "\\t" & tabURL & "\\t" & tabName
-                    end repeat
+    /// AppleScript that returns one "window<TAB>tab<TAB>url<TAB>title" line per tab. Read-only.
+    static let scanScript = """
+        tell application "Safari"
+            set tabData to {}
+            set winCount to count of windows
+            repeat with w from 1 to winCount
+                set tabCount to count of tabs of window w
+                repeat with t from 1 to tabCount
+                    set tabURL to URL of tab t of window w
+                    set tabName to name of tab t of window w
+                    set end of tabData to (w as text) & "\\t" & (t as text) & "\\t" & tabURL & "\\t" & tabName
                 end repeat
-                set AppleScript's text item delimiters to "\\n"
-                return tabData as text
-            end tell
-        """)
+            end repeat
+            set AppleScript's text item delimiters to "\\n"
+            return tabData as text
+        end tell
+        """
 
+    /// Runs a script and returns its string result, or nil and the error message.
+    private static func run(_ source: String) -> (String?, String) {
         var errorInfo: NSDictionary?
-        guard let result = script?.executeAndReturnError(&errorInfo) else {
-            let errMsg = (errorInfo?[NSAppleScript.errorMessage] as? String) ?? "Unknown error"
-            isScanning = false
-            if errMsg.contains("not allowed") || errMsg.contains("permission") {
+        let result = NSAppleScript(source: source)?.executeAndReturnError(&errorInfo)
+        let message = (errorInfo?[NSAppleScript.errorMessage] as? String) ?? "Unknown error"
+        return (result.map { $0.stringValue ?? "" }, message)
+    }
+
+    private func finishScan(output: String?, errorMessage: String, generation: Int) {
+        isScanning = false
+        guard let raw = output else {
+            if errorMessage.contains("not allowed") || errorMessage.contains("permission") {
                 lastScanError = "Automation permission denied. Go to System Settings > Privacy & Security > Automation and enable Safari for this app."
             } else {
-                lastScanError = "Safari scan failed: \(errMsg)"
+                lastScanError = "Safari scan failed: \(errorMessage)"
             }
             return
         }
-
-        let raw = result.stringValue ?? ""
+        if lastScanError != nil { lastScanError = nil }
+        // Tabs were closed while this scan ran: its positions are out of date. Scan again.
+        guard generation == mutationGeneration else {
+            scanAllTabs()
+            return
+        }
         let now = Date()
-        var newTabs: [SafariTab] = []
+        let newTabs = Self.parseTabs(raw, now: now, history: &history)
+        // Publish only real changes. Assigning an equal list still notifies observers and redraws the UI.
+        if !SafariTab.sameContent(newTabs, tabs) { tabs = newTabs }
+        if now.timeIntervalSince(lastHistorySave) >= 60 {
+            TabHistoryStore.save(history)
+            lastHistorySave = now
+        }
+    }
 
+    /// Parses scan output and updates first-seen and last-seen times for each URL.
+    static func parseTabs(_ raw: String, now: Date, history: inout TabHistory) -> [SafariTab] {
+        var newTabs: [SafariTab] = []
         for line in raw.split(separator: "\n") {
-            let parts = line.split(separator: "\t", maxSplits: 3)
+            let parts = line.split(separator: "\t", maxSplits: 3, omittingEmptySubsequences: false)
             guard parts.count >= 4 else { continue }
             let winIdx = Int(parts[0]) ?? 0
             let tabIdx = Int(parts[1]) ?? 0
             let url = String(parts[2])
             let title = String(parts[3])
 
-            // Track first-seen
             if history.firstSeen[url] == nil {
                 history.firstSeen[url] = now
             }
             history.lastSeen[url] = now
 
-            let firstSeen = history.firstSeen[url] ?? now
-
-            let tab = SafariTab(
+            newTabs.append(SafariTab(
                 id: "\(winIdx)-\(tabIdx)",
                 url: url,
                 title: title,
                 windowIndex: winIdx,
                 tabIndex: tabIdx,
-                firstSeen: firstSeen
-            )
-            newTabs.append(tab)
+                firstSeen: history.firstSeen[url] ?? now
+            ))
         }
+        return newTabs
+    }
 
-        tabs = newTabs
-        isScanning = false
-        TabHistoryStore.save(history)
+    /// AppleScript string literal for `value`.
+    static func appleScriptString(_ value: String) -> String {
+        "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    /// Script that acts on a tab only if it still shows the expected URL. Positions come from the last
+    /// scan and can be seconds old; without this check a reordered window would get the wrong tab closed.
+    static func guardedScript(_ tab: SafariTab, action: String) -> String {
+        """
+        tell application "Safari"
+            if (count of windows) >= \(tab.windowIndex) then
+                if (count of tabs of window \(tab.windowIndex)) >= \(tab.tabIndex) then
+                    if URL of tab \(tab.tabIndex) of window \(tab.windowIndex) is \(appleScriptString(tab.url)) then
+                        \(action)
+                    end if
+                end if
+            end if
+        end tell
+        """
     }
 
     func switchToTab(_ tab: SafariTab) {
-        let script = NSAppleScript(source: """
-            tell application "Safari"
-                set current tab of window \(tab.windowIndex) to tab \(tab.tabIndex) of window \(tab.windowIndex)
-                set index of window \(tab.windowIndex) to 1
-                activate
-            end tell
-        """)
-        var errorInfo: NSDictionary?
-        script?.executeAndReturnError(&errorInfo)
+        let script = Self.guardedScript(tab, action: """
+            set current tab of window \(tab.windowIndex) to tab \(tab.tabIndex) of window \(tab.windowIndex)
+                        set index of window \(tab.windowIndex) to 1
+                        activate
+            """)
+        Self.scriptQueue.async { _ = SafariScanner.run(script) }
     }
 
     func closeTab(_ tab: SafariTab) {
-        let script = NSAppleScript(source: """
-            tell application "Safari"
-                close tab \(tab.tabIndex) of window \(tab.windowIndex)
-            end tell
-        """)
-        var errorInfo: NSDictionary?
-        script?.executeAndReturnError(&errorInfo)
-
-        // Remove from list immediately
-        tabs.removeAll { $0.id == tab.id }
+        closeTabs([tab])
     }
 
     func closeTabs(_ tabsToClose: [SafariTab]) {
-        // Close in reverse order to avoid index shifting
+        guard !tabsToClose.isEmpty else { return }
+        // Close from the end of each window first, so earlier positions stay valid.
         let sorted = tabsToClose.sorted {
             if $0.windowIndex != $1.windowIndex { return $0.windowIndex > $1.windowIndex }
             return $0.tabIndex > $1.tabIndex
         }
-        for tab in sorted {
-            closeTab(tab)
+        let scripts = sorted.map { Self.guardedScript($0, action: "close tab \($0.tabIndex) of window \($0.windowIndex)") }
+        mutationGeneration += 1
+        // Remove from the list immediately; the next scan confirms.
+        let ids = Set(tabsToClose.map { $0.id })
+        tabs.removeAll { ids.contains($0.id) }
+        Self.scriptQueue.async {
+            for script in scripts { _ = SafariScanner.run(script) }
+            DispatchQueue.main.async { [weak self] in self?.scanAllTabs() }
         }
     }
 

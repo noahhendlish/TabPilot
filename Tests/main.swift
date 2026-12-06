@@ -93,5 +93,41 @@ check(r5.unclustered.map { $0.id } == ["1-2"], "unclaimed duplicate copy is uncl
 check(ClusterResolver.resolve(clusters: [], liveTabs: snapshot).unclustered.count == snapshot.count, "no clusters: everything unclustered")
 check(ClusterResolver.resolve(clusters: clustersFromSnapshot, liveTabs: []).clusters["cluster-0"]?.isEmpty == true, "no live tabs: clusters empty")
 
+// MARK: - Safari scan (synthetic output; no AppleScript is run)
+
+for n in [500, 1000, 2000] {
+    let raw = (0..<n).map { "1\t\($0 + 1)\thttps://site\($0 % 450).example/p\tSynthetic \($0)" }.joined(separator: "\n")
+    var history = TabHistory(firstSeen: [:], lastSeen: [:])
+    let started = Date()
+    let parsed = SafariScanner.parseTabs(raw, now: Date(timeIntervalSince1970: 100), history: &history)
+    let elapsed = Date().timeIntervalSince(started)
+    check(parsed.count == n && Set(parsed.map { $0.id }).count == n, "scan parse keeps every tab at \(n) tabs")
+    check(elapsed < 0.1, "scan parse within 0.1s at \(n) tabs (took \(elapsed)s)")
+}
+
+var scanHistory = TabHistory(firstSeen: ["https://old.example/": Date(timeIntervalSince1970: 1)], lastSeen: [:])
+let scanned = SafariScanner.parseTabs("1\t1\thttps://old.example/\tOld\n1\t2\thttps://new.example/\t\nbad line",
+                                      now: Date(timeIntervalSince1970: 50), history: &scanHistory)
+check(scanned.count == 2, "malformed lines are skipped and a tab with an empty title is kept")
+check(scanned.first?.firstSeen == Date(timeIntervalSince1970: 1), "first-seen comes from history")
+check(scanHistory.lastSeen["https://new.example/"] == Date(timeIntervalSince1970: 50), "last-seen is recorded")
+check(scanned.last?.title == "", "empty title is preserved")
+
+let before = [tab("https://a.example/1", 1, 1), tab("https://b.example/2", 1, 2)]
+var navigated = before
+navigated[1] = tab("https://moved.example/", 1, 2)
+check(before == navigated, "SafariTab == compares positions only")
+check(!SafariTab.sameContent(before, navigated), "a URL change in the same position counts as a change")
+check(SafariTab.sameContent(before, before), "an identical scan is not a change")
+var retitled = before
+retitled[0] = SafariTab(id: "1-1", url: "https://a.example/1", title: "Renamed", windowIndex: 1, tabIndex: 1,
+                        firstSeen: Date(timeIntervalSince1970: 0))
+check(!SafariTab.sameContent(before, retitled), "a title change counts as a change")
+
+check(SafariScanner.appleScriptString(#"a"b\c"#) == #""a\"b\\c""#, "AppleScript strings escape quotes and backslashes")
+let guarded = SafariScanner.guardedScript(tab(#"https://x.example/?q="1""#, 2, 3), action: "close tab 3 of window 2")
+check(guarded.contains(#"is "https://x.example/?q=\"1\"" then"#), "close and switch check the tab's URL first")
+check(guarded.contains("(count of tabs of window 2) >= 3"), "close and switch check the position exists")
+
 print("Passed: \(passed), Failed: \(failed)")
 exit(failed == 0 ? 0 : 1)
