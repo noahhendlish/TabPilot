@@ -148,5 +148,16 @@ let p6 = ClusterPrompt.build(tabs: snapshot, settings: s6)
 check(p6.contains("into 2-4 semantic"), "count range is reflected in the prompt")
 check(p6.contains("Group by project") && p6.contains("Shopping\nWork"), "instructions and preferred names are included")
 
+// Stored preferences: defaults when unset, values when set.
+let freshDefaults = UserDefaults(suiteName: "tabpilot-test-\(UUID().uuidString)")!
+check(ClusterSettings.stored(freshDefaults) == ClusterSettings(), "unset preferences give the original defaults")
+freshDefaults.set("gpt-test", forKey: "clusterModel")
+freshDefaults.set("low", forKey: "clusterEffort")
+freshDefaults.set(2, forKey: "clusterMinCount")
+freshDefaults.set(5, forKey: "clusterMaxCount")
+let storedSettings = ClusterSettings.stored(freshDefaults)
+check(storedSettings.model == "gpt-test" && storedSettings.effort == "low" && storedSettings.countRange == 2...5,
+      "stored preferences are read back")
+
 print("Passed: \(passed), Failed: \(failed)")
 exit(failed == 0 ? 0 : 1)

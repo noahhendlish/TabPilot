@@ -597,6 +597,10 @@ class TabClusterer {
 
         pendingTabs = tabs
         isNLQuery = true
+        // Same model and reasoning preferences as clustering.
+        settings = ClusterSettings.stored()
+        availableModels = []
+        settingsNote = nil
         currentQuery = query
         accumulatedResponse = ""
         nlResponse = ""
@@ -716,11 +720,17 @@ class TabClusterer {
         Respond helpfully. If the user wants to close, find, or act on specific tabs, mention them by their index number in brackets. If the user wants a summary, provide a concise overview. Keep your response brief and actionable.
         """
 
-        _ = rpcSend(method: "turn/start", params: [
+        let (effective, note) = settings.validated(against: availableModels)
+        settingsNote = note
+        var params: [String: Any] = [
             "threadId": tid,
-            "effort": "medium",
+            "effort": effective.effort,
             "input": [["type": "text", "text": prompt, "textElements": [] as [Any]]]
-        ])
+        ]
+        if !effective.model.isEmpty {
+            params["model"] = effective.model
+        }
+        _ = rpcSend(method: "turn/start", params: params)
     }
 
     private func handleMessage(_ text: String) {
@@ -747,11 +757,7 @@ class TabClusterer {
 
             switch method {
             case "initialize":
-                if isNLQuery {
-                    sendThreadStart()
-                } else {
-                    sendModelList()
-                }
+                sendModelList()
             case "model/list":
                 availableModels = CodexModelParser.parse(result)
                 sendThreadStart()
@@ -915,6 +921,18 @@ struct ClusterSettings: Equatable {
     var maxClusters = 8
     var instructions = ""           // extra classification guidance, free text
     var preferredNames = ""         // optional taxonomy, one category name per line
+
+    /// Settings as stored by the settings popover (@AppStorage keys).
+    static func stored(_ defaults: UserDefaults = .standard) -> ClusterSettings {
+        ClusterSettings(
+            model: defaults.string(forKey: "clusterModel") ?? "",
+            effort: defaults.string(forKey: "clusterEffort") ?? defaultEffort,
+            minClusters: defaults.object(forKey: "clusterMinCount") == nil ? 3 : defaults.integer(forKey: "clusterMinCount"),
+            maxClusters: defaults.object(forKey: "clusterMaxCount") == nil ? 8 : defaults.integer(forKey: "clusterMaxCount"),
+            instructions: defaults.string(forKey: "clusterInstructions") ?? "",
+            preferredNames: defaults.string(forKey: "clusterTaxonomy") ?? ""
+        )
+    }
 
     /// Cluster count bounds, kept within 2...20 with min <= max.
     var countRange: ClosedRange<Int> {
