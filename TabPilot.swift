@@ -541,6 +541,11 @@ class TabClusterer {
     var clusters: [TabCluster] = []
     var nlResponse = ""
     var isNLQuery = false
+    /// Models and reasoning levels from `model/list`. Empty if discovery was unavailable.
+    var availableModels: [CodexModel] = []
+    /// Set when a requested setting was not supported and a fallback was used.
+    var settingsNote: String?
+    private var settings = ClusterSettings()
 
     private var ws: RawWebSocket?
     private var nextId = 1
@@ -556,7 +561,10 @@ class TabClusterer {
         return false
     }
 
-    func clusterTabs(_ tabs: [SafariTab]) {
+    func clusterTabs(_ tabs: [SafariTab], settings: ClusterSettings = ClusterSettings()) {
+        self.settings = settings
+        settingsNote = nil
+        availableModels = []
         guard !tabs.isEmpty else {
             state = .error("No tabs to cluster")
             return
@@ -662,6 +670,10 @@ class TabClusterer {
         ])
     }
 
+    private func sendModelList() {
+        _ = rpcSend(method: "model/list", params: ["limit": 100, "includeHidden": false])
+    }
+
     private func sendThreadStart() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         _ = rpcSend(method: "thread/start", params: [
@@ -673,32 +685,18 @@ class TabClusterer {
     private func sendClusterTurn() {
         guard let tid = threadId else { return }
 
-        let tabList = pendingTabs.enumerated().map { (i, tab) in
-            "[\(i)] \(tab.title) — \(tab.url)"
-        }.joined(separator: "\n")
-
-        let prompt = """
-        You are a tab organizer. Given a list of Safari browser tabs, group them into 3-8 semantic clusters based on topic similarity. Each tab belongs to exactly one cluster.
-
-        Return ONLY valid JSON in this exact format:
-        {"clusters": [{"name": "short cluster name", "description": "1-sentence description", "tabIndices": [0, 3, 7]}]}
-
-        Rules:
-        - Cluster names should be 2-4 words, descriptive (e.g., "React Development", "Apartment Search")
-        - Every tab index must appear in exactly one cluster
-        - If a tab doesn't fit any cluster, put it in a "Miscellaneous" cluster
-        - Order clusters by size (largest first)
-        - Tab indices are 0-based and correspond to the numbers in brackets below
-
-        Tabs:
-        \(tabList)
-        """
-
-        _ = rpcSend(method: "turn/start", params: [
+        let (effective, note) = settings.validated(against: availableModels)
+        settingsNote = note
+        var params: [String: Any] = [
             "threadId": tid,
-            "effort": "medium",
-            "input": [["type": "text", "text": prompt, "textElements": [] as [Any]]]
-        ])
+            "effort": effective.effort,
+            "input": [["type": "text", "text": ClusterPrompt.build(tabs: pendingTabs, settings: effective), "textElements": [] as [Any]]]
+        ]
+        // Omit the model key unless the user chose one, so the server default applies.
+        if !effective.model.isEmpty {
+            params["model"] = effective.model
+        }
+        _ = rpcSend(method: "turn/start", params: params)
     }
 
     private func sendNLTurn() {
@@ -734,6 +732,12 @@ class TabClusterer {
             pendingRequests.removeValue(forKey: id)
 
             if let error = json["error"] as? [String: Any] {
+                if method == "model/list" {
+                    // Server cannot list models: continue with the server defaults.
+                    availableModels = []
+                    sendThreadStart()
+                    return
+                }
                 let msg = error["message"] as? String ?? "Unknown error"
                 state = .error("Codex error (\(method)): \(msg)")
                 return
@@ -743,6 +747,13 @@ class TabClusterer {
 
             switch method {
             case "initialize":
+                if isNLQuery {
+                    sendThreadStart()
+                } else {
+                    sendModelList()
+                }
+            case "model/list":
+                availableModels = CodexModelParser.parse(result)
                 sendThreadStart()
             case "thread/start":
                 if let thread = result["thread"] as? [String: Any],
@@ -880,6 +891,112 @@ enum ClusterResolver {
         }
         pools = [:]
         return (byCluster, liveTabs.filter { !claimedIDs.contains($0.id) })
+    }
+}
+
+// MARK: - Clustering Settings
+
+/// A model and its reasoning levels, as reported by the app server's `model/list`.
+struct CodexModel: Equatable {
+    let id: String
+    let displayName: String
+    let efforts: [String]
+    let defaultEffort: String
+    let isDefault: Bool
+}
+
+/// User-chosen clustering options. The defaults produce the original prompt and request exactly.
+struct ClusterSettings: Equatable {
+    static let defaultEffort = "medium"
+
+    var model = ""                  // "" = server default model
+    var effort = ClusterSettings.defaultEffort
+    var minClusters = 3
+    var maxClusters = 8
+    var instructions = ""           // extra classification guidance, free text
+    var preferredNames = ""         // optional taxonomy, one category name per line
+
+    /// Cluster count bounds, kept within 2...20 with min <= max.
+    var countRange: ClosedRange<Int> {
+        let lo = min(max(minClusters, 2), 20)
+        let hi = min(max(maxClusters, lo), 20)
+        return lo...hi
+    }
+
+    /// Returns settings adjusted for the models the server reports, with a note describing any change.
+    /// With no discovery data, settings are returned unchanged and the server decides.
+    func validated(against models: [CodexModel]) -> (settings: ClusterSettings, note: String?) {
+        guard !models.isEmpty else { return (self, nil) }
+        var result = self
+        var notes: [String] = []
+        let selected = model.isEmpty ? nil : models.first { $0.id == model }
+        if !model.isEmpty && selected == nil {
+            result.model = ""
+            notes.append("model \(model) is not available; using the default model")
+        }
+        let active = selected ?? models.first { $0.isDefault } ?? models[0]
+        if !active.efforts.contains(effort) {
+            result.effort = active.defaultEffort
+            notes.append("\(effort) effort is not supported by \(active.displayName); using \(active.defaultEffort)")
+        }
+        return (result, notes.isEmpty ? nil : notes.joined(separator: "; "))
+    }
+}
+
+enum CodexModelParser {
+    /// Reads a `model/list` result. Hidden models are skipped.
+    static func parse(_ result: [String: Any]) -> [CodexModel] {
+        let items = result["data"] as? [[String: Any]] ?? []
+        return items.compactMap { item in
+            if (item["hidden"] as? Bool) == true { return nil }
+            guard let modelId = (item["model"] as? String) ?? (item["id"] as? String), !modelId.isEmpty else { return nil }
+            let efforts = (item["supportedReasoningEfforts"] as? [[String: Any]] ?? [])
+                .compactMap { $0["reasoningEffort"] as? String }
+            return CodexModel(
+                id: modelId,
+                displayName: item["displayName"] as? String ?? modelId,
+                efforts: efforts,
+                defaultEffort: item["defaultReasoningEffort"] as? String ?? ClusterSettings.defaultEffort,
+                isDefault: (item["isDefault"] as? Bool) ?? false
+            )
+        }
+    }
+}
+
+enum ClusterPrompt {
+    /// Builds the clustering prompt. With default settings the output matches the original prompt exactly.
+    static func build(tabs: [SafariTab], settings: ClusterSettings) -> String {
+        let range = settings.countRange
+        let tabList = tabs.enumerated().map { (i, tab) in
+            "[\(i)] \(tab.title) — \(tab.url)"
+        }.joined(separator: "\n")
+
+        var extra = ""
+        let taxonomy = settings.preferredNames.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !taxonomy.isEmpty {
+            extra += "\nPreferred cluster names (use one when a tab fits; otherwise name clusters freely):\n\(taxonomy)\n"
+        }
+        let instructions = settings.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !instructions.isEmpty {
+            extra += "\nAdditional instructions from the user:\n\(instructions)\n"
+        }
+
+        return """
+        You are a tab organizer. Given a list of Safari browser tabs, group them into \(range.lowerBound)-\(range.upperBound) semantic clusters based on topic similarity. Each tab belongs to exactly one cluster.
+
+        Return ONLY valid JSON in this exact format:
+        {"clusters": [{"name": "short cluster name", "description": "1-sentence description", "tabIndices": [0, 3, 7]}]}
+
+        Rules:
+        - Cluster names should be 2-4 words, descriptive (e.g., "React Development", "Apartment Search")
+        - Every tab index must appear in exactly one cluster
+        - If a tab doesn't fit any cluster, put it in a "Miscellaneous" cluster
+        - Order clusters by size (largest first)
+        - Tab indices are 0-based and correspond to the numbers in brackets below
+        \(extra)
+        Tabs:
+        \(tabList)
+        """
     }
 }
 
@@ -1176,6 +1293,26 @@ struct ContentView: View {
     @State private var showNLResponse = true
     @AppStorage("appHeight") private var appHeight: Double = 480
     @AppStorage("appWidth") private var appWidth: Double = 420
+    @AppStorage("clusterModel") private var clusterModel: String = ""
+    @AppStorage("clusterEffort") private var clusterEffort: String = "medium"
+    @AppStorage("clusterMinCount") private var clusterMinCount: Int = 3
+    @AppStorage("clusterMaxCount") private var clusterMaxCount: Int = 8
+    @AppStorage("clusterInstructions") private var clusterInstructions: String = ""
+    @AppStorage("clusterTaxonomy") private var clusterTaxonomy: String = ""
+
+    private var clusterSettings: ClusterSettings {
+        ClusterSettings(model: clusterModel, effort: clusterEffort,
+                        minClusters: clusterMinCount, maxClusters: clusterMaxCount,
+                        instructions: clusterInstructions, preferredNames: clusterTaxonomy)
+    }
+
+    /// Reasoning levels for the selected model, or a common set when discovery is unavailable.
+    private var effortChoices: [String] {
+        let fromModel = clusterer.availableModels.first { $0.id == clusterModel }?.efforts
+            ?? clusterer.availableModels.first { $0.isDefault }?.efforts
+        if let list = fromModel, !list.isEmpty { return list }
+        return ["low", "medium", "high"]
+    }
     @State private var showSettings = false
 
     enum BulkCloseAction {
@@ -1280,6 +1417,56 @@ struct ContentView: View {
                                     .foregroundStyle(TPTheme.textSecondary)
                                 Slider(value: $nlResponseHeight, in: 60...350, step: 10)
                                     .frame(width: 180)
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("AI Clustering")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(TPTheme.textPrimary)
+
+                                Picker("Model", selection: $clusterModel) {
+                                    Text("Server default").tag("")
+                                    ForEach(clusterer.availableModels, id: \.id) { m in
+                                        Text(m.displayName).tag(m.id)
+                                    }
+                                }
+                                .font(.system(size: 11))
+
+                                Picker("Reasoning", selection: $clusterEffort) {
+                                    ForEach(effortChoices, id: \.self) { Text($0).tag($0) }
+                                }
+                                .font(.system(size: 11))
+
+                                Stepper("Min clusters: \(clusterMinCount)", value: $clusterMinCount, in: 2...20)
+                                    .font(.system(size: 11))
+                                Stepper("Max clusters: \(clusterMaxCount)", value: $clusterMaxCount, in: 2...20)
+                                    .font(.system(size: 11))
+
+                                Text("Extra instructions")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(TPTheme.textSecondary)
+                                TextEditor(text: $clusterInstructions)
+                                    .font(.system(size: 11))
+                                    .frame(height: 44)
+
+                                Text("Preferred names (one per line)")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(TPTheme.textSecondary)
+                                TextEditor(text: $clusterTaxonomy)
+                                    .font(.system(size: 11))
+                                    .frame(height: 44)
+
+                                Button("Reset Clustering") {
+                                    clusterModel = ""
+                                    clusterEffort = "medium"
+                                    clusterMinCount = 3
+                                    clusterMaxCount = 8
+                                    clusterInstructions = ""
+                                    clusterTaxonomy = ""
+                                }
+                                .font(.system(size: 11))
+                                .foregroundStyle(TPTheme.accent)
+                                .buttonStyle(.plain)
                             }
 
                             Button("Reset Defaults") {
@@ -1472,7 +1659,7 @@ struct ContentView: View {
 
                     // Cluster button
                     Button(action: {
-                        clusterer.clusterTabs(scanner.tabs)
+                        clusterer.clusterTabs(scanner.tabs, settings: clusterSettings)
                         viewMode = .cluster
                     }) {
                         HStack(spacing: 4) {
@@ -1497,6 +1684,12 @@ struct ContentView: View {
                 }
 
                 // Codex status
+                if let note = clusterer.settingsNote {
+                    Text(note)
+                        .font(.system(size: 9))
+                        .foregroundStyle(TPTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                }
                 if case .error(let msg) = clusterer.state {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle.fill")

@@ -93,5 +93,60 @@ check(r5.unclustered.map { $0.id } == ["1-2"], "unclaimed duplicate copy is uncl
 check(ClusterResolver.resolve(clusters: [], liveTabs: snapshot).unclustered.count == snapshot.count, "no clusters: everything unclustered")
 check(ClusterResolver.resolve(clusters: clustersFromSnapshot, liveTabs: []).clusters["cluster-0"]?.isEmpty == true, "no live tabs: clusters empty")
 
+// MARK: - Clustering settings, model discovery, prompt
+
+let models = [
+    CodexModel(id: "fast-model", displayName: "Fast", efforts: ["low", "medium"], defaultEffort: "low", isDefault: false),
+    CodexModel(id: "big-model", displayName: "Big", efforts: ["low", "medium", "high"], defaultEffort: "medium", isDefault: true),
+]
+
+let defaults = ClusterSettings()
+check(defaults.model == "" && defaults.effort == "medium" && defaults.countRange == 3...8,
+      "defaults match the original behaviour")
+let (v0, n0) = defaults.validated(against: models)
+check(v0 == defaults && n0 == nil, "defaults pass validation unchanged")
+
+var s1 = ClusterSettings(); s1.model = "fast-model"; s1.effort = "high"
+let (v1, n1) = s1.validated(against: models)
+check(v1.model == "fast-model" && v1.effort == "low" && n1 != nil,
+      "unsupported effort falls back to that model's default, with a note")
+
+var s2 = ClusterSettings(); s2.model = "retired-model"
+let (v2, n2) = s2.validated(against: models)
+check(v2.model == "" && n2 != nil, "unknown model falls back to the default model, with a note")
+
+let (v3, n3) = s1.validated(against: [])
+check(v3 == s1 && n3 == nil, "without discovery, settings are sent as configured")
+
+var s4 = ClusterSettings(); s4.minClusters = 9; s4.maxClusters = 4
+check(s4.countRange == 9...9, "max below min is raised to min")
+var s5 = ClusterSettings(); s5.minClusters = 1; s5.maxClusters = 50
+check(s5.countRange == 2...20, "count range is clamped to 2...20")
+
+let modelList: [String: Any] = ["data": [
+    ["model": "m1", "displayName": "M1", "hidden": false, "isDefault": true, "defaultReasoningEffort": "medium",
+     "supportedReasoningEfforts": [["reasoningEffort": "low", "description": ""], ["reasoningEffort": "medium", "description": ""]]],
+    ["model": "hidden-one", "displayName": "H", "hidden": true, "isDefault": false, "defaultReasoningEffort": "low",
+     "supportedReasoningEfforts": []],
+]]
+let parsedModels = CodexModelParser.parse(modelList)
+check(parsedModels.map { $0.id } == ["m1"], "hidden models are skipped")
+check(parsedModels.first?.efforts == ["low", "medium"] && parsedModels.first?.isDefault == true,
+      "reasoning efforts and default flag are parsed")
+check(CodexModelParser.parse([:]).isEmpty, "missing data yields no models")
+
+let p0 = ClusterPrompt.build(tabs: snapshot, settings: ClusterSettings())
+check(p0.contains("group them into 3-8 semantic clusters"), "default prompt keeps the 3-8 wording")
+check(!p0.contains("Additional instructions") && !p0.contains("Preferred cluster names"),
+      "default prompt has no extra sections")
+check(p0.hasSuffix("Tabs:\n[0] Title https://a.example/1 — https://a.example/1\n[1] Title https://b.example/2 — https://b.example/2\n[2] Title https://c.example/3 — https://c.example/3\n[3] Title https://d.example/4 — https://d.example/4"),
+      "tab list is appended in order")
+
+var s6 = ClusterSettings(); s6.minClusters = 2; s6.maxClusters = 4
+s6.instructions = "Group by project"; s6.preferredNames = "Shopping\nWork"
+let p6 = ClusterPrompt.build(tabs: snapshot, settings: s6)
+check(p6.contains("into 2-4 semantic"), "count range is reflected in the prompt")
+check(p6.contains("Group by project") && p6.contains("Shopping\nWork"), "instructions and preferred names are included")
+
 print("Passed: \(passed), Failed: \(failed)")
 exit(failed == 0 ? 0 : 1)
