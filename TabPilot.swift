@@ -982,6 +982,9 @@ struct ClusterSettings: Equatable {
 
     var model = ""                  // "" = server default model
     var effort = ClusterSettings.defaultEffort
+    /// Experimental. Off: the original guidance of 3-8 clusters is used and min/max are ignored.
+    /// On: `minClusters...maxClusters` is used in the prompt and, where responses are validated, enforced.
+    var customCounts = false
     var minClusters = 3
     var maxClusters = 8
     var instructions = ""           // extra classification guidance, free text
@@ -992,6 +995,7 @@ struct ClusterSettings: Equatable {
         ClusterSettings(
             model: defaults.string(forKey: "clusterModel") ?? "",
             effort: defaults.string(forKey: "clusterEffort") ?? defaultEffort,
+            customCounts: defaults.bool(forKey: "clusterCustomCounts"),
             minClusters: defaults.object(forKey: "clusterMinCount") == nil ? 3 : defaults.integer(forKey: "clusterMinCount"),
             maxClusters: defaults.object(forKey: "clusterMaxCount") == nil ? 8 : defaults.integer(forKey: "clusterMaxCount"),
             instructions: defaults.string(forKey: "clusterInstructions") ?? "",
@@ -1002,8 +1006,13 @@ struct ClusterSettings: Equatable {
     /// Allowed cluster counts for the settings UI, the prompt, and validation. Defaults are 3...8.
     static let countBounds = 2...100
 
-    /// Cluster count bounds, kept within `countBounds` with min <= max.
+    /// The original guidance: 3-8 clusters. A suggestion to the model, never enforced.
+    static let defaultRange = 3...8
+
+    /// Cluster count bounds for the prompt: the default range, or the custom range when enabled
+    /// (kept within `countBounds` with min <= max).
     var countRange: ClosedRange<Int> {
+        guard customCounts else { return ClusterSettings.defaultRange }
         let lo = min(max(minClusters, ClusterSettings.countBounds.lowerBound), ClusterSettings.countBounds.upperBound)
         let hi = min(max(maxClusters, lo), ClusterSettings.countBounds.upperBound)
         return lo...hi
@@ -1381,13 +1390,15 @@ struct ContentView: View {
     @AppStorage("appWidth") private var appWidth: Double = 420
     @AppStorage("clusterModel") private var clusterModel: String = ""
     @AppStorage("clusterEffort") private var clusterEffort: String = "medium"
+    @AppStorage("clusterCustomCounts") private var clusterCustomCounts: Bool = false
+    @State private var advancedExpanded = false
     @AppStorage("clusterMinCount") private var clusterMinCount: Int = 3
     @AppStorage("clusterMaxCount") private var clusterMaxCount: Int = 8
     @AppStorage("clusterInstructions") private var clusterInstructions: String = ""
     @AppStorage("clusterTaxonomy") private var clusterTaxonomy: String = ""
 
     private var clusterSettings: ClusterSettings {
-        ClusterSettings(model: clusterModel, effort: clusterEffort,
+        ClusterSettings(model: clusterModel, effort: clusterEffort, customCounts: clusterCustomCounts,
                         minClusters: clusterMinCount, maxClusters: clusterMaxCount,
                         instructions: clusterInstructions, preferredNames: clusterTaxonomy)
     }
@@ -1511,50 +1522,90 @@ struct ContentView: View {
                                     .foregroundStyle(TPTheme.textPrimary)
 
                                 HStack {
-                                    Picker("Model", selection: $clusterModel) {
-                                        Text("Server default").tag("")
-                                        ForEach(clusterer.availableModels, id: \.id) { m in
-                                            Text(m.displayName).tag(m.id)
-                                        }
-                                    }
+                                    Text("Model")
+                                    Spacer()
                                     Button(clusterer.isDiscoveringModels ? "Loading…" : "Refresh") {
                                         clusterer.discoverModels()
                                     }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(TPTheme.accent)
                                     .disabled(clusterer.isDiscoveringModels)
                                     .help("List the models the Codex app server offers. Does not run the model.")
                                 }
                                 .font(.system(size: 11))
+                                .foregroundStyle(TPTheme.textSecondary)
                                 .onAppear {
                                     if clusterer.availableModels.isEmpty { clusterer.discoverModels() }
                                 }
-
-                                Picker("Reasoning", selection: $clusterEffort) {
-                                    ForEach(effortChoices, id: \.self) { Text($0).tag($0) }
+                                Picker("Model", selection: $clusterModel) {
+                                    Text("Server default").tag("")
+                                    ForEach(clusterer.availableModels, id: \.id) { m in
+                                        Text(m.displayName).tag(m.id)
+                                    }
                                 }
+                                .labelsHidden()
+                                .controlSize(.small)
                                 .font(.system(size: 11))
 
-                                Stepper("Min clusters: \(clusterMinCount)", value: $clusterMinCount, in: ClusterSettings.countBounds)
+                                HStack {
+                                    Text("Reasoning")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(TPTheme.textSecondary)
+                                    Spacer()
+                                    Picker("Reasoning", selection: $clusterEffort) {
+                                        ForEach(effortChoices, id: \.self) { Text($0).tag($0) }
+                                    }
+                                    .labelsHidden()
+                                    .controlSize(.small)
+                                    .fixedSize()
                                     .font(.system(size: 11))
-                                Stepper("Max clusters: \(clusterMaxCount)", value: $clusterMaxCount, in: ClusterSettings.countBounds)
-                                    .font(.system(size: 11))
+                                }
 
-                                Text("Extra instructions")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(TPTheme.textSecondary)
-                                TextEditor(text: $clusterInstructions)
-                                    .font(.system(size: 11))
-                                    .frame(height: 44)
+                                DisclosureGroup("Advanced", isExpanded: $advancedExpanded) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("Extra instructions")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(TPTheme.textSecondary)
+                                        TextEditor(text: $clusterInstructions)
+                                            .font(.system(size: 11))
+                                            .frame(height: 44)
 
-                                Text("Preferred names (one per line)")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(TPTheme.textSecondary)
-                                TextEditor(text: $clusterTaxonomy)
-                                    .font(.system(size: 11))
-                                    .frame(height: 44)
+                                        Text("Preferred names (one per line)")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(TPTheme.textSecondary)
+                                        TextEditor(text: $clusterTaxonomy)
+                                            .font(.system(size: 11))
+                                            .frame(height: 44)
+
+                                        Toggle("Custom cluster count (Experimental)", isOn: $clusterCustomCounts)
+                                            .font(.system(size: 11))
+                                        if clusterCustomCounts {
+                                            Stepper("Min: \(clusterMinCount)", value: $clusterMinCount, in: ClusterSettings.countBounds)
+                                                .font(.system(size: 11))
+                                            Stepper("Max: \(clusterMaxCount)", value: $clusterMaxCount, in: ClusterSettings.countBounds)
+                                                .font(.system(size: 11))
+                                            Text(clusterMinCount > clusterMaxCount
+                                                 ? "Min is above max, so \(clusterSettings.countRange.lowerBound)–\(clusterSettings.countRange.upperBound) is used. The model is asked for this range."
+                                                 : "The model is asked for \(clusterSettings.countRange.lowerBound)–\(clusterSettings.countRange.upperBound) clusters.")
+                                                .font(.system(size: 9))
+                                                .foregroundStyle(TPTheme.textSecondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        } else {
+                                            Text("Off: the model is guided to 3–8 clusters. This is a suggestion and is not enforced.")
+                                                .font(.system(size: 9))
+                                                .foregroundStyle(TPTheme.textSecondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                    .padding(.top, 4)
+                                }
+                                .font(.system(size: 11))
+                                .foregroundStyle(TPTheme.textSecondary)
 
                                 Button("Reset Clustering") {
                                     clusterModel = ""
                                     clusterEffort = "medium"
+                                    clusterCustomCounts = false
                                     clusterMinCount = 3
                                     clusterMaxCount = 8
                                     clusterInstructions = ""
@@ -1574,6 +1625,7 @@ struct ContentView: View {
                             .foregroundStyle(TPTheme.accent)
                             .buttonStyle(.plain)
                         }
+                        .frame(width: 180, alignment: .leading)
                         .padding(14)
                     }
                 }

@@ -118,11 +118,11 @@ check(v2.model == "" && n2 != nil, "unknown model falls back to the default mode
 let (v3, n3) = s1.validated(against: [])
 check(v3 == s1 && n3 == nil, "without discovery, settings are sent as configured")
 
-var s4 = ClusterSettings(); s4.minClusters = 9; s4.maxClusters = 4
+var s4 = ClusterSettings(); s4.customCounts = true; s4.minClusters = 9; s4.maxClusters = 4
 check(s4.countRange == 9...9, "max below min is raised to min")
-var s5 = ClusterSettings(); s5.minClusters = 1; s5.maxClusters = 50
+var s5 = ClusterSettings(); s5.customCounts = true; s5.minClusters = 1; s5.maxClusters = 50
 check(s5.countRange == 2...50, "max within 2...100 is kept")
-var s5b = ClusterSettings(); s5b.minClusters = 1; s5b.maxClusters = 500
+var s5b = ClusterSettings(); s5b.customCounts = true; s5b.minClusters = 1; s5b.maxClusters = 500
 check(s5b.countRange == 2...100, "count range is clamped to 2...100")
 
 let modelList: [String: Any] = ["data": [
@@ -144,7 +144,7 @@ check(!p0.contains("Additional instructions") && !p0.contains("Preferred cluster
 check(p0.hasSuffix("Tabs:\n[0] Title https://a.example/1 — https://a.example/1\n[1] Title https://b.example/2 — https://b.example/2\n[2] Title https://c.example/3 — https://c.example/3\n[3] Title https://d.example/4 — https://d.example/4"),
       "tab list is appended in order")
 
-var s6 = ClusterSettings(); s6.minClusters = 2; s6.maxClusters = 4
+var s6 = ClusterSettings(); s6.customCounts = true; s6.minClusters = 2; s6.maxClusters = 4
 s6.instructions = "Group by project"; s6.preferredNames = "Shopping\nWork"
 let p6 = ClusterPrompt.build(tabs: snapshot, settings: s6)
 check(p6.contains("into 2-4 semantic"), "count range is reflected in the prompt")
@@ -155,6 +155,7 @@ let freshDefaults = UserDefaults(suiteName: "tabpilot-test-\(UUID().uuidString)"
 check(ClusterSettings.stored(freshDefaults) == ClusterSettings(), "unset preferences give the original defaults")
 freshDefaults.set("gpt-test", forKey: "clusterModel")
 freshDefaults.set("low", forKey: "clusterEffort")
+freshDefaults.set(true, forKey: "clusterCustomCounts")
 freshDefaults.set(2, forKey: "clusterMinCount")
 freshDefaults.set(5, forKey: "clusterMaxCount")
 let storedSettings = ClusterSettings.stored(freshDefaults)
@@ -163,9 +164,23 @@ check(storedSettings.model == "gpt-test" && storedSettings.effort == "low" && st
 
 // MARK: - Cluster count cap and response validation
 
-var wide = ClusterSettings(); wide.minClusters = 3; wide.maxClusters = 100
+var wide = ClusterSettings(); wide.customCounts = true; wide.minClusters = 3; wide.maxClusters = 100
 check(wide.countRange == 3...100, "count range accepts up to 100")
 check(ClusterSettings().countRange == 3...8, "default count range stays 3...8")
+
+// Custom cluster counts are experimental and off by default: min and max are ignored until enabled.
+var offSettings = ClusterSettings(); offSettings.minClusters = 20; offSettings.maxClusters = 40
+check(!offSettings.customCounts && offSettings.countRange == 3...8, "with custom counts off, min and max are ignored")
+check(ClusterPrompt.build(tabs: snapshot, settings: offSettings).contains("group them into 3-8 semantic clusters"),
+      "with custom counts off, the prompt keeps the original 3-8 guidance")
+check(ClusterPrompt.build(tabs: snapshot, settings: offSettings) == ClusterPrompt.build(tabs: snapshot, settings: ClusterSettings()),
+      "stored min and max do not change the prompt while custom counts are off")
+let offDefaults = UserDefaults(suiteName: "tabpilot-test-\(UUID().uuidString)")!
+offDefaults.set(20, forKey: "clusterMinCount"); offDefaults.set(40, forKey: "clusterMaxCount")
+check(!ClusterSettings.stored(offDefaults).customCounts && ClusterSettings.stored(offDefaults).countRange == 3...8,
+      "stored min and max are kept but inactive when the toggle is off")
+offDefaults.set(true, forKey: "clusterCustomCounts")
+check(ClusterSettings.stored(offDefaults).countRange == 20...40, "turning the toggle on activates the stored range")
 let manyTabs = (0..<100).map { tab("https://many.example/\($0)", 1, $0) }
 check(ClusterPrompt.build(tabs: manyTabs, settings: wide).contains("3-100 semantic clusters"), "prompt states the 100-cluster range")
 let hundred = "{\"clusters\":[" + (0..<100).map { "{\"name\":\"N\($0)\",\"description\":\"\",\"tabIndices\":[\($0)]}" }.joined(separator: ",") + "]}"
