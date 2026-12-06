@@ -852,25 +852,34 @@ enum ClusterParser {
             return nil
         }
 
+        // A response with more clusters than the largest allowed setting is not usable.
+        guard rawClusters.count <= ClusterSettings.countBounds.upperBound else { return nil }
+
         var claimed = Set<Int>()
         var result: [TabCluster] = []
         for (i, raw) in rawClusters.enumerated() {
             var urls: [String] = []
             for case let number as NSNumber in (raw["tabIndices"] as? [Any] ?? []) {
-                let idx = number.intValue
+                // Only whole numbers count: JSON booleans and fractions also arrive as NSNumber.
+                guard CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      let idx = Int(exactly: number.doubleValue) else { continue }
                 guard idx >= 0, idx < snapshot.count, !claimed.contains(idx) else { continue }
                 claimed.insert(idx)
                 urls.append(snapshot[idx].url)
             }
+            // A cluster whose tabs were all invalid or already claimed has nothing to show.
+            guard !urls.isEmpty else { continue }
+            let rawName = (raw["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             result.append(TabCluster(
                 id: "cluster-\(i)",
-                name: raw["name"] as? String ?? "Cluster \(i + 1)",
+                name: rawName.isEmpty ? "Cluster \(i + 1)" : rawName,
                 description: raw["description"] as? String ?? "",
                 memberURLs: urls,
                 color: TabCluster.clusterColors[i % TabCluster.clusterColors.count]
             ))
         }
-        return result
+        // No cluster with a valid tab means the response is unusable, not "every tab is unclustered".
+        return result.isEmpty ? nil : result
     }
 }
 
@@ -934,10 +943,13 @@ struct ClusterSettings: Equatable {
         )
     }
 
-    /// Cluster count bounds, kept within 2...20 with min <= max.
+    /// Allowed cluster counts for the settings UI, the prompt, and validation. Defaults are 3...8.
+    static let countBounds = 2...100
+
+    /// Cluster count bounds, kept within `countBounds` with min <= max.
     var countRange: ClosedRange<Int> {
-        let lo = min(max(minClusters, 2), 20)
-        let hi = min(max(maxClusters, lo), 20)
+        let lo = min(max(minClusters, ClusterSettings.countBounds.lowerBound), ClusterSettings.countBounds.upperBound)
+        let hi = min(max(maxClusters, lo), ClusterSettings.countBounds.upperBound)
         return lo...hi
     }
 
@@ -1455,9 +1467,9 @@ struct ContentView: View {
                                 }
                                 .font(.system(size: 11))
 
-                                Stepper("Min clusters: \(clusterMinCount)", value: $clusterMinCount, in: 2...20)
+                                Stepper("Min clusters: \(clusterMinCount)", value: $clusterMinCount, in: ClusterSettings.countBounds)
                                     .font(.system(size: 11))
-                                Stepper("Max clusters: \(clusterMaxCount)", value: $clusterMaxCount, in: 2...20)
+                                Stepper("Max clusters: \(clusterMaxCount)", value: $clusterMaxCount, in: ClusterSettings.countBounds)
                                     .font(.system(size: 11))
 
                                 Text("Extra instructions")

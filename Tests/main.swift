@@ -121,7 +121,9 @@ check(v3 == s1 && n3 == nil, "without discovery, settings are sent as configured
 var s4 = ClusterSettings(); s4.minClusters = 9; s4.maxClusters = 4
 check(s4.countRange == 9...9, "max below min is raised to min")
 var s5 = ClusterSettings(); s5.minClusters = 1; s5.maxClusters = 50
-check(s5.countRange == 2...20, "count range is clamped to 2...20")
+check(s5.countRange == 2...50, "max within 2...100 is kept")
+var s5b = ClusterSettings(); s5b.minClusters = 1; s5b.maxClusters = 500
+check(s5b.countRange == 2...100, "count range is clamped to 2...100")
 
 let modelList: [String: Any] = ["data": [
     ["model": "m1", "displayName": "M1", "hidden": false, "isDefault": true, "defaultReasoningEffort": "medium",
@@ -158,6 +160,28 @@ freshDefaults.set(5, forKey: "clusterMaxCount")
 let storedSettings = ClusterSettings.stored(freshDefaults)
 check(storedSettings.model == "gpt-test" && storedSettings.effort == "low" && storedSettings.countRange == 2...5,
       "stored preferences are read back")
+
+// MARK: - Cluster count cap and response validation
+
+var wide = ClusterSettings(); wide.minClusters = 3; wide.maxClusters = 100
+check(wide.countRange == 3...100, "count range accepts up to 100")
+check(ClusterSettings().countRange == 3...8, "default count range stays 3...8")
+let manyTabs = (0..<100).map { tab("https://many.example/\($0)", 1, $0) }
+check(ClusterPrompt.build(tabs: manyTabs, settings: wide).contains("3-100 semantic clusters"), "prompt states the 100-cluster range")
+let hundred = "{\"clusters\":[" + (0..<100).map { "{\"name\":\"N\($0)\",\"description\":\"\",\"tabIndices\":[\($0)]}" }.joined(separator: ",") + "]}"
+check(ClusterParser.parse(hundred, snapshot: manyTabs)?.count == 100, "parser accepts a 100-cluster response")
+let tooMany = "{\"clusters\":[" + (0..<101).map { "{\"name\":\"N\($0)\",\"description\":\"\",\"tabIndices\":[\($0 % 100)]}" }.joined(separator: ",") + "]}"
+check(ClusterParser.parse(tooMany, snapshot: manyTabs) == nil, "parser rejects more than 100 clusters")
+let emptyCluster = #"{"clusters":[{"name":"Empty","description":"","tabIndices":[]},{"name":"Kept","description":"","tabIndices":[0]}]}"#
+check(ClusterParser.parse(emptyCluster, snapshot: manyTabs)?.map { $0.name } == ["Kept"], "parser drops clusters with no valid tabs")
+check(ClusterParser.parse(#"{"clusters":[]}"#, snapshot: snapshot) == nil, "no clusters is a failed response")
+check(ClusterParser.parse(#"{"clusters":[{"name":"S","tabIndices":["0","1"]}]}"#, snapshot: snapshot) == nil,
+      "string indices are not valid; a response with no valid index fails")
+let oddIndices = #"{"clusters":[{"name":"B","tabIndices":[true, 1.5, 2.0, 3]}]}"#
+check(ClusterParser.parse(oddIndices, snapshot: snapshot)?[0].memberURLs == ["https://c.example/3", "https://d.example/4"],
+      "booleans and fractions are ignored; whole-number floats are accepted")
+check(ClusterParser.parse(#"{"clusters":[{"name":"  ","tabIndices":[0]}]}"#, snapshot: snapshot)?[0].name == "Cluster 1",
+      "a blank name gets a default")
 
 print("Passed: \(passed), Failed: \(failed)")
 exit(failed == 0 ? 0 : 1)
