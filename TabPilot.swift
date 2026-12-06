@@ -1487,6 +1487,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                     .popover(isPresented: $showSettings) {
+                        ScrollView(.vertical) {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Window Size")
                                 .font(.system(size: 12, weight: .semibold))
@@ -1627,6 +1628,8 @@ struct ContentView: View {
                         }
                         .frame(width: 180, alignment: .leading)
                         .padding(14)
+                        }
+                        .frame(maxHeight: 480)
                     }
                 }
 
