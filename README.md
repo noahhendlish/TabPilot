@@ -134,6 +134,12 @@ Single file: `TabPilot.swift` (1644 lines). No dependencies. No Xcode project. J
 | `ContentView` | 770 | Full popup UI — header, search, filters, tab list, footer |
 | `TabPilotApp` | 25 | MenuBarExtra entry point with tab count label |
 
+Run the unit tests (synthetic data only, no Safari access):
+
+```bash
+Tests/run-tests.sh
+```
+
 ### Performance
 
 | Operation | Time |

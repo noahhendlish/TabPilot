@@ -273,7 +273,9 @@ struct TabCluster: Identifiable {
     let id: String
     let name: String
     let description: String
-    var tabIndices: [Int]
+    /// URLs of member tabs, with multiplicity. Matched to live tabs by URL (see ClusterResolver),
+    /// so the cluster stays correct when the live tab list changes.
+    var memberURLs: [String]
     let color: Color
 
     static let clusterColors: [Color] = [
@@ -804,46 +806,80 @@ class TabClusterer {
     }
 
     private func parseClusterResponse() {
-        // Try to extract JSON from the response
-        var jsonStr = accumulatedResponse
-
-        // Find JSON object in response (may be wrapped in markdown code block)
-        if let range = jsonStr.range(of: "\\{[\\s\\S]*\"clusters\"[\\s\\S]*\\}", options: .regularExpression) {
-            jsonStr = String(jsonStr[range])
-        }
-
-        guard let data = jsonStr.data(using: .utf8),
-              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawClusters = parsed["clusters"] as? [[String: Any]] else {
+        // Members are resolved against the snapshot taken when clustering started, not the live list.
+        guard let parsed = ClusterParser.parse(accumulatedResponse, snapshot: pendingTabs) else {
             state = .error("Could not parse AI cluster response. Try again.")
             return
         }
+        clusters = parsed
+        state = .done
+    }
+}
 
-        var newClusters: [TabCluster] = []
-        for (i, raw) in rawClusters.enumerated() {
-            let name = raw["name"] as? String ?? "Cluster \(i + 1)"
-            let desc = raw["description"] as? String ?? ""
-            let indices: [Int]
-            if let arr = raw["tabIndices"] as? [Int] {
-                indices = arr
-            } else if let arr = raw["tabIndices"] as? [NSNumber] {
-                indices = arr.map { $0.intValue }
-            } else {
-                indices = []
-            }
+// MARK: - Cluster Parsing and Resolution
 
-            let color = TabCluster.clusterColors[i % TabCluster.clusterColors.count]
-            newClusters.append(TabCluster(
-                id: "cluster-\(i)",
-                name: name,
-                description: desc,
-                tabIndices: indices,
-                color: color
-            ))
+/// Pure logic for clustering results. Kept free of UI and network so it can be unit tested.
+enum ClusterParser {
+    /// Parses a clustering response. Member indices refer to positions in `snapshot`, the tab
+    /// list captured when clustering was requested. Each member is stored as its URL. Out-of-range
+    /// indices are ignored, and a snapshot position belongs to at most one cluster.
+    static func parse(_ response: String, snapshot: [SafariTab]) -> [TabCluster]? {
+        var jsonStr = response
+        // The model may wrap the JSON in a markdown code block or prose.
+        if let range = jsonStr.range(of: "\\{[\\s\\S]*\"clusters\"[\\s\\S]*\\}", options: .regularExpression) {
+            jsonStr = String(jsonStr[range])
+        }
+        guard let data = jsonStr.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawClusters = parsed["clusters"] as? [[String: Any]] else {
+            return nil
         }
 
-        clusters = newClusters
-        state = .done
+        var claimed = Set<Int>()
+        var result: [TabCluster] = []
+        for (i, raw) in rawClusters.enumerated() {
+            var urls: [String] = []
+            for case let number as NSNumber in (raw["tabIndices"] as? [Any] ?? []) {
+                let idx = number.intValue
+                guard idx >= 0, idx < snapshot.count, !claimed.contains(idx) else { continue }
+                claimed.insert(idx)
+                urls.append(snapshot[idx].url)
+            }
+            result.append(TabCluster(
+                id: "cluster-\(i)",
+                name: raw["name"] as? String ?? "Cluster \(i + 1)",
+                description: raw["description"] as? String ?? "",
+                memberURLs: urls,
+                color: TabCluster.clusterColors[i % TabCluster.clusterColors.count]
+            ))
+        }
+        return result
+    }
+}
+
+enum ClusterResolver {
+    /// Matches cluster members to live tabs by URL. Each member claims the next unclaimed live tab
+    /// with the same URL, in live order, so duplicate URLs are distributed across clusters.
+    /// Members whose tab has closed are dropped. Live tabs no cluster claims are returned as `unclustered`.
+    static func resolve(clusters: [TabCluster], liveTabs: [SafariTab]) -> (clusters: [String: [SafariTab]], unclustered: [SafariTab]) {
+        var pools: [String: [SafariTab]] = Dictionary(grouping: liveTabs, by: { $0.url })
+        var cursor: [String: Int] = [:]
+        var byCluster: [String: [SafariTab]] = [:]
+        var claimedIDs = Set<String>()
+
+        for cluster in clusters {
+            var mine: [SafariTab] = []
+            for url in cluster.memberURLs {
+                let n = cursor[url, default: 0]
+                guard let pool = pools[url], n < pool.count else { continue }
+                mine.append(pool[n])
+                claimedIDs.insert(pool[n].id)
+                cursor[url] = n + 1
+            }
+            byCluster[cluster.id] = mine
+        }
+        pools = [:]
+        return (byCluster, liveTabs.filter { !claimedIDs.contains($0.id) })
     }
 }
 
@@ -1344,12 +1380,16 @@ struct ContentView: View {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         if viewMode == .cluster && !clusterer.clusters.isEmpty {
                             // AI Cluster view
-                            ForEach(clusterer.clusters) { cluster in
-                                let clusterTabs = cluster.tabIndices.compactMap { idx -> SafariTab? in
-                                    guard idx < scanner.tabs.count else { return nil }
-                                    let tab = scanner.tabs[idx]
-                                    return filteredTabs.contains(tab) ? tab : nil
-                                }
+                            let resolved = ClusterResolver.resolve(clusters: clusterer.clusters, liveTabs: scanner.tabs)
+                            let unclusteredCluster = TabCluster(
+                                id: "unclustered", name: "Not clustered",
+                                description: "Opened since the last clustering",
+                                memberURLs: [], color: .gray)
+                            ForEach(clusterer.clusters + [unclusteredCluster]) { cluster in
+                                let members = cluster.id == unclusteredCluster.id
+                                    ? resolved.unclustered
+                                    : (resolved.clusters[cluster.id] ?? [])
+                                let clusterTabs = members.filter { filteredTabs.contains($0) }
                                 if !clusterTabs.isEmpty {
                                     ClusterGroupView(
                                         cluster: cluster,
@@ -1618,7 +1658,9 @@ struct ContentView: View {
 
 // MARK: - App
 
+#if !TABPILOT_TESTS
 @main
+#endif
 struct TabPilotApp: App {
     @State private var scanner = SafariScanner()
     @State private var clusterer = TabClusterer()
