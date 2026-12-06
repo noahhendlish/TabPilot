@@ -564,7 +564,6 @@ class TabClusterer {
     func clusterTabs(_ tabs: [SafariTab], settings: ClusterSettings = ClusterSettings()) {
         self.settings = settings
         settingsNote = nil
-        availableModels = []
         guard !tabs.isEmpty else {
             state = .error("No tabs to cluster")
             return
@@ -599,7 +598,6 @@ class TabClusterer {
         isNLQuery = true
         // Same model and reasoning preferences as clustering.
         settings = ClusterSettings.stored()
-        availableModels = []
         settingsNote = nil
         currentQuery = query
         accumulatedResponse = ""
@@ -613,8 +611,43 @@ class TabClusterer {
         connectToCodex()
     }
 
+    private var discoverySocket: RawWebSocket?
+    /// True while `discoverModels()` is waiting for the server.
+    private(set) var isDiscoveringModels = false
+    static let discoveryTimeout: TimeInterval = 10
+
+    /// Lists the server's models for the settings popover. Sends only `initialize` and `model/list`:
+    /// no thread or turn is started, so this never runs inference. Keeps the previous list on failure.
+    func discoverModels() {
+        guard discoverySocket == nil else { return }
+        let socket = RawWebSocket(host: CodexEndpoint.host, port: CodexEndpoint.port)
+        discoverySocket = socket
+        isDiscoveringModels = true
+        let finish: ([CodexModel]?) -> Void = { [weak self, weak socket] models in
+            guard let self, let socket, self.discoverySocket === socket else { return }
+            if let models { self.availableModels = models }
+            socket.disconnect()
+            self.discoverySocket = nil
+            self.isDiscoveringModels = false
+        }
+        socket.onConnect = { [weak socket] in
+            socket?.send(CodexRPC.request(id: 1, method: "initialize", params: CodexRPC.initializeParams))
+        }
+        socket.onMessage = { [weak socket] text in
+            guard let json = CodexRPC.decode(text), let id = json["id"] as? Int else { return }
+            if id == 1 {
+                socket?.send(CodexRPC.request(id: 2, method: "model/list", params: CodexRPC.modelListParams))
+            } else if id == 2 {
+                finish((json["result"] as? [String: Any]).map(CodexModelParser.parse))
+            }
+        }
+        socket.onDisconnect = { _ in finish(nil) }
+        socket.connect()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.discoveryTimeout) { finish(nil) }
+    }
+
     private func connectToCodex() {
-        let socket = RawWebSocket(host: "127.0.0.1", port: 8080)
+        let socket = RawWebSocket(host: CodexEndpoint.host, port: CodexEndpoint.port)
 
         socket.onConnect = { [weak self] in
             self?.sendInitialize()
@@ -627,7 +660,7 @@ class TabClusterer {
         socket.onDisconnect = { [weak self] reason in
             guard let self else { return }
             if case .connecting = self.state {
-                self.state = .error("Cannot connect to Codex. Run: codex app-server --listen ws://127.0.0.1:8080")
+                self.state = .error("Cannot connect to Codex. Run: \(CodexEndpoint.listenHint)")
             } else if case .clustering = self.state {
                 self.state = .error("Disconnected: \(reason)")
             }
@@ -669,13 +702,11 @@ class TabClusterer {
     }
 
     private func sendInitialize() {
-        _ = rpcSend(method: "initialize", params: [
-            "clientInfo": ["name": "TabPilot", "version": "0.1.0"]
-        ])
+        _ = rpcSend(method: "initialize", params: CodexRPC.initializeParams)
     }
 
     private func sendModelList() {
-        _ = rpcSend(method: "model/list", params: ["limit": 100, "includeHidden": false])
+        _ = rpcSend(method: "model/list", params: CodexRPC.modelListParams)
     }
 
     private func sendThreadStart() {
@@ -906,6 +937,31 @@ enum ClusterResolver {
         }
         pools = [:]
         return (byCluster, liveTabs.filter { !claimedIDs.contains($0.id) })
+    }
+}
+
+// MARK: - Codex Connection
+
+enum CodexEndpoint {
+    static let host = "127.0.0.1"
+    /// The app server's port. Tests point this at a mock server.
+    static var port: UInt16 = 8080
+    static var listenHint: String { "codex app-server --listen ws://\(host):\(port)" }
+}
+
+enum CodexRPC {
+    static let initializeParams: [String: Any] = ["clientInfo": ["name": "TabPilot", "version": "0.1.0"]]
+    static let modelListParams: [String: Any] = ["limit": 100, "includeHidden": false]
+
+    static func request(id: Int, method: String, params: Any) -> String {
+        let msg: [String: Any] = ["jsonrpc": "2.0", "id": id, "method": method, "params": params]
+        guard let data = try? JSONSerialization.data(withJSONObject: msg) else { return "{}" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func decode(_ text: String) -> [String: Any]? {
+        guard let data = text.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 }
 
@@ -1454,13 +1510,23 @@ struct ContentView: View {
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(TPTheme.textPrimary)
 
-                                Picker("Model", selection: $clusterModel) {
-                                    Text("Server default").tag("")
-                                    ForEach(clusterer.availableModels, id: \.id) { m in
-                                        Text(m.displayName).tag(m.id)
+                                HStack {
+                                    Picker("Model", selection: $clusterModel) {
+                                        Text("Server default").tag("")
+                                        ForEach(clusterer.availableModels, id: \.id) { m in
+                                            Text(m.displayName).tag(m.id)
+                                        }
                                     }
+                                    Button(clusterer.isDiscoveringModels ? "Loading…" : "Refresh") {
+                                        clusterer.discoverModels()
+                                    }
+                                    .disabled(clusterer.isDiscoveringModels)
+                                    .help("List the models the Codex app server offers. Does not run the model.")
                                 }
                                 .font(.system(size: 11))
+                                .onAppear {
+                                    if clusterer.availableModels.isEmpty { clusterer.discoverModels() }
+                                }
 
                                 Picker("Reasoning", selection: $clusterEffort) {
                                     ForEach(effortChoices, id: \.self) { Text($0).tag($0) }

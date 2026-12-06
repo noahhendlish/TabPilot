@@ -183,5 +183,45 @@ check(ClusterParser.parse(oddIndices, snapshot: snapshot)?[0].memberURLs == ["ht
 check(ClusterParser.parse(#"{"clusters":[{"name":"  ","tabIndices":[0]}]}"#, snapshot: snapshot)?[0].name == "Cluster 1",
       "a blank name gets a default")
 
+// MARK: - Protocol against a mock app server (no real model)
+
+do {
+    let server = try MockCodexServer()
+    CodexEndpoint.port = server.port
+    server.modelListResult = ["data": [
+        ["model": "m1", "displayName": "M1", "isDefault": true, "defaultReasoningEffort": "medium",
+         "supportedReasoningEfforts": [["reasoningEffort": "medium"]]],
+        ["model": "hidden", "displayName": "H", "hidden": true],
+        ["model": "m3", "displayName": "M3", "isDefault": false, "defaultReasoningEffort": "low",
+         "supportedReasoningEfforts": [["reasoningEffort": "low"], ["reasoningEffort": "medium"]]],
+    ]]
+
+    let discoverer = TabClusterer()
+    discoverer.discoverModels()
+    check(waitUntil { !discoverer.isDiscoveringModels }, "model discovery finishes")
+    check(discoverer.availableModels.map { $0.id } == ["m1", "m3"], "discovery lists visible models")
+    check(server.methods("thread/start") == 0 && server.methods("turn/start") == 0,
+          "discovery starts no thread or turn, so no inference runs")
+
+    server.failModelList = true
+    discoverer.discoverModels()
+    check(waitUntil { !discoverer.isDiscoveringModels }, "failed discovery finishes")
+    check(discoverer.availableModels.count == 2, "failed discovery keeps the previous list")
+    server.failModelList = false
+
+    // A clustering request sends the chosen model and a supported effort, and applies the response.
+    var chosen = ClusterSettings(); chosen.model = "m3"; chosen.effort = "high"
+    let requester = TabClusterer()
+    requester.clusterTabs(snapshot, settings: chosen)
+    check(waitUntil { requester.state == .done }, "mock clustering request completes")
+    let turnParams = server.log.last { $0.method == "turn/start" }?.params ?? [:]
+    check(turnParams["model"] as? String == "m3", "turn/start carries the chosen model")
+    check(turnParams["effort"] as? String == "low", "unsupported effort falls back to the model default")
+    check(requester.clusters.first?.memberURLs.count == snapshot.count, "mock response is applied")
+    server.stop()
+} catch {
+    check(false, "mock server failed to start: \(error)")
+}
+
 print("Passed: \(passed), Failed: \(failed)")
 exit(failed == 0 ? 0 : 1)

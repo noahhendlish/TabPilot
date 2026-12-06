@@ -3,6 +3,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="$(mktemp -d)"
-swiftc -DTABPILOT_TESTS -O -Xfrontend -disable-sandbox -o "$OUT/tests" TabPilot.swift Tests/main.swift
+swiftc -DTABPILOT_TESTS -O -Xfrontend -disable-sandbox -o "$OUT/tests" TabPilot.swift Tests/MockCodexServer.swift Tests/main.swift
 "$OUT/tests"
 rm -rf "$OUT"
