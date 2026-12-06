@@ -147,7 +147,10 @@ Tests/run-tests.sh
 | Bulk read 80 tab URLs + titles | ~85ms |
 | Full scan cycle (AppleScript + processing) | ~100ms |
 | Poll interval | 5 seconds |
-| Tab history JSON write | ~1ms |
+| Tab history JSON write | ~1ms, at most once a minute and on quit |
+| Bulk read ~500 tabs | 1.5-2.1 s, on a background queue (the UI stays responsive) |
+
+Safari scripts run on one background queue. The tab list is updated only when a scan differs, so an idle scan does not redraw the UI. Switching and closing check that the tab at the stored position still has the expected URL.
 
 ### Data storage
 
