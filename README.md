@@ -115,6 +115,7 @@ swiftc -parse-as-library -o TabPilot TabPilot.swift
 | Bulk close stale tabs | With Stale filter active, click "Close N stale" |
 | AI clustering | Click "Cluster with AI" (requires Codex server) |
 | Ask about tabs | Type a question in "Ask about your tabs..." |
+| Export tabs | Click "Export": all tabs, the current view, selected tabs (right-click → Add to Export Selection), or one cluster, as Markdown, JSON, CSV, or bookmarks HTML. Every open copy is exported with its cluster id, name, and description. JSON carries `"schema": "tabpilot.tabs"` and `"schemaVersion": 2`. Nothing is sent over the network |
 | Resize the window | Click the gear icon, adjust sliders |
 | Quit | Click "Quit" at the bottom-right |
 
