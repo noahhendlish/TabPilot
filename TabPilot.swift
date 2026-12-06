@@ -883,6 +883,18 @@ enum ClusterResolver {
         pools = [:]
         return (byCluster, liveTabs.filter { !claimedIDs.contains($0.id) })
     }
+
+    /// Owning cluster for each live tab instance, keyed by `SafariTab.id`. Tabs no cluster claims are absent.
+    static func clusterByTabID(clusters: [TabCluster], liveTabs: [SafariTab]) -> [String: TabCluster] {
+        let resolved = resolve(clusters: clusters, liveTabs: liveTabs)
+        var owners: [String: TabCluster] = [:]
+        for cluster in clusters {
+            for tab in resolved.clusters[cluster.id] ?? [] {
+                owners[tab.id] = cluster
+            }
+        }
+        return owners
+    }
 }
 
 // MARK: - Export
@@ -915,13 +927,15 @@ struct ExportRecord: Codable, Equatable {
     var url: String
     var window: Int
     var tab: Int
+    var clusterId: String?
     var cluster: String?
+    var clusterDescription: String?
     var duplicate: Bool
     var firstSeen: Date?
     var lastSeen: Date?
 
     enum CodingKeys: String, CodingKey {
-        case title, url, window, tab, cluster, duplicate, firstSeen, lastSeen
+        case title, url, window, tab, clusterId, cluster, clusterDescription, duplicate, firstSeen, lastSeen
     }
 
     func encode(to encoder: Encoder) throws {
@@ -930,27 +944,50 @@ struct ExportRecord: Codable, Equatable {
         try c.encode(url, forKey: .url)
         try c.encode(window, forKey: .window)
         try c.encode(tab, forKey: .tab)
+        try c.encode(clusterId, forKey: .clusterId)
         try c.encode(cluster, forKey: .cluster)
+        try c.encode(clusterDescription, forKey: .clusterDescription)
         try c.encode(duplicate, forKey: .duplicate)
         try c.encode(firstSeen, forKey: .firstSeen)
         try c.encode(lastSeen, forKey: .lastSeen)
     }
 }
 
+/// Cluster summary in the JSON envelope. Lists only clusters with at least one exported record.
+struct ExportCluster: Codable, Equatable {
+    let id: String
+    let name: String
+    let description: String
+    let tabCount: Int
+}
+
+/// One exported section. Clusters are keyed by id; unclustered tabs form a final "Not clustered" group.
+struct ExportGroup {
+    let title: String
+    let description: String?
+    let records: [ExportRecord]
+}
+
 /// Pure serialization for exports. Nothing leaves the machine; callers write the result to a file the user picks.
 enum TabExporter {
-    static func records(tabs: [SafariTab], clusterLabels: [String: String], history: TabHistory) -> [ExportRecord] {
+    /// `tabs` is the set to export. `allTabs` is the full live list: cluster membership is resolved once
+    /// over it, so an exported subset keeps the same cluster assignment the cluster view shows.
+    static func records(tabs: [SafariTab], allTabs: [SafariTab], clusters: [TabCluster], history: TabHistory) -> [ExportRecord] {
+        let owners = ClusterResolver.clusterByTabID(clusters: clusters, liveTabs: allTabs)
         var openCopies: [String: Int] = [:]
         for tab in tabs { openCopies[tab.url, default: 0] += 1 }
         return tabs
             .sorted { ($0.windowIndex, $0.tabIndex) < ($1.windowIndex, $1.tabIndex) }
             .map { tab in
-                ExportRecord(
+                let owner = owners[tab.id]
+                return ExportRecord(
                     title: tab.title,
                     url: tab.url,
                     window: tab.windowIndex,
                     tab: tab.tabIndex,
-                    cluster: clusterLabels[tab.url],
+                    clusterId: owner?.id,
+                    cluster: owner?.name,
+                    clusterDescription: owner.flatMap { $0.description.isEmpty ? nil : $0.description },
                     duplicate: (openCopies[tab.url] ?? 0) > 1,
                     firstSeen: history.firstSeen[tab.url],
                     lastSeen: history.lastSeen[tab.url]
@@ -958,32 +995,56 @@ enum TabExporter {
             }
     }
 
-    static func render(_ records: [ExportRecord], format: ExportFormat, exportedAt: Date) -> String {
+    /// `clusters` supplies the cluster order for the JSON envelope. Other formats read it from the records.
+    static func render(_ records: [ExportRecord], format: ExportFormat, clusters: [TabCluster], exportedAt: Date) -> String {
         switch format {
         case .markdown: return markdown(records, exportedAt: exportedAt)
-        case .json: return json(records, exportedAt: exportedAt)
+        case .json: return json(records, clusters: clusters, exportedAt: exportedAt)
         case .csv: return csv(records)
         case .bookmarks: return bookmarks(records, exportedAt: exportedAt)
         }
     }
 
-    /// Groups by cluster when any record has one, otherwise by window. Keeps first-seen order.
-    static func grouped(_ records: [ExportRecord]) -> [(title: String, records: [ExportRecord])] {
-        let hasClusters = records.contains { $0.cluster != nil }
+    /// Groups by cluster id when any record has a cluster, otherwise by window. Clusters keep first-seen
+    /// order, and "Not clustered" comes last.
+    static func grouped(_ records: [ExportRecord]) -> [ExportGroup] {
+        guard records.contains(where: { $0.clusterId != nil }) else {
+            var order: [String] = []
+            var buckets: [String: [ExportRecord]] = [:]
+            for record in records {
+                let key = "Window \(record.window)"
+                if buckets[key] == nil { order.append(key) }
+                buckets[key, default: []].append(record)
+            }
+            return order.map { ExportGroup(title: $0, description: nil, records: buckets[$0] ?? []) }
+        }
         var order: [String] = []
         var buckets: [String: [ExportRecord]] = [:]
         for record in records {
-            let key = hasClusters ? (record.cluster ?? "Not clustered") : "Window \(record.window)"
-            if buckets[key] == nil { order.append(key) }
-            buckets[key, default: []].append(record)
+            guard let id = record.clusterId else { continue }
+            if buckets[id] == nil { order.append(id) }
+            buckets[id, default: []].append(record)
         }
-        return order.map { (title: $0, records: buckets[$0] ?? []) }
+        var groups = order.map { id -> ExportGroup in
+            let members = buckets[id] ?? []
+            return ExportGroup(title: members.first?.cluster ?? id,
+                               description: members.first?.clusterDescription,
+                               records: members)
+        }
+        let unclustered = records.filter { $0.clusterId == nil }
+        if !unclustered.isEmpty {
+            groups.append(ExportGroup(title: "Not clustered", description: nil, records: unclustered))
+        }
+        return groups
     }
 
     static func markdown(_ records: [ExportRecord], exportedAt: Date) -> String {
         var out = "# TabPilot export\n\nExported \(isoString(exportedAt)) · \(records.count) tabs\n"
         for group in grouped(records) {
             out += "\n## \(escapeMarkdownText(group.title))\n\n"
+            if let description = group.description, !description.isEmpty {
+                out += "_\(escapeMarkdownText(oneLine(description)))_\n\n"
+            }
             for r in group.records {
                 var line = "- [\(escapeMarkdownText(oneLine(r.title.isEmpty ? r.url : r.title)))](\(escapeMarkdownURL(r.url)))"
                 line += " — window \(r.window), tab \(r.tab)"
@@ -995,24 +1056,30 @@ enum TabExporter {
         return out
     }
 
-    static func json(_ records: [ExportRecord], exportedAt: Date) -> String {
+    static func json(_ records: [ExportRecord], clusters: [TabCluster], exportedAt: Date) -> String {
         struct Envelope: Encodable {
             /// Versioned schema so external tools can detect format changes.
             let schema = "tabpilot.tabs"
-            let schemaVersion = 1
+            let schemaVersion = 2
             let exportedAt: Date
             let tabCount: Int
+            let clusters: [ExportCluster]
             let tabs: [ExportRecord]
+        }
+        let summaries: [ExportCluster] = clusters.compactMap { cluster in
+            let count = records.filter { $0.clusterId == cluster.id }.count
+            guard count > 0 else { return nil }
+            return ExportCluster(id: cluster.id, name: cluster.name, description: cluster.description, tabCount: count)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let envelope = Envelope(exportedAt: exportedAt, tabCount: records.count, tabs: records)
+        let envelope = Envelope(exportedAt: exportedAt, tabCount: records.count, clusters: summaries, tabs: records)
         guard let data = try? encoder.encode(envelope) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }
 
-    static let csvHeader = "title,url,window,tab,cluster,duplicate,first_seen,last_seen"
+    static let csvHeader = "title,url,window,tab,cluster_id,cluster,cluster_description,duplicate,first_seen,last_seen"
 
     static func csv(_ records: [ExportRecord]) -> String {
         let rows = records.map { r in
@@ -1021,7 +1088,9 @@ enum TabExporter {
                 csvField(r.url),
                 String(r.window),
                 String(r.tab),
+                csvField(r.clusterId ?? ""),
                 csvField(r.cluster ?? ""),
+                csvField(r.clusterDescription ?? ""),
                 r.duplicate ? "true" : "false",
                 r.firstSeen.map(isoString) ?? "",
                 r.lastSeen.map(isoString) ?? "",
@@ -1055,6 +1124,9 @@ enum TabExporter {
         """
         for group in grouped(records) {
             out += "    <DT><H3 ADD_DATE=\"\(epochSeconds(exportedAt))\">\(escapeHTML(group.title))</H3>\n"
+            if let description = group.description, !description.isEmpty {
+                out += "    <DD>\(escapeHTML(oneLine(description)))\n"
+            }
             out += "    <DL><p>\n"
             for r in group.records {
                 let text = r.title.isEmpty ? r.url : r.title
@@ -1440,18 +1512,6 @@ struct ContentView: View {
     @AppStorage("appHeight") private var appHeight: Double = 480
     @AppStorage("appWidth") private var appWidth: Double = 420
 
-    /// URL → cluster name, from the same resolution the cluster view uses.
-    private var clusterLabels: [String: String] {
-        let resolved = ClusterResolver.resolve(clusters: clusterer.clusters, liveTabs: scanner.tabs)
-        var labels: [String: String] = [:]
-        for cluster in clusterer.clusters {
-            for tab in resolved.clusters[cluster.id] ?? [] {
-                labels[tab.url] = cluster.name
-            }
-        }
-        return labels
-    }
-
     private func toggleSelection(_ tab: SafariTab) {
         if exportSelection.contains(tab.url) {
             exportSelection.remove(tab.url)
@@ -1461,9 +1521,16 @@ struct ContentView: View {
     }
 
     private func runExport(_ tabs: [SafariTab], format: ExportFormat, name: String) {
-        let records = TabExporter.records(tabs: tabs, clusterLabels: clusterLabels, history: TabHistoryStore.load())
-        let text = TabExporter.render(records, format: format, exportedAt: Date())
+        let records = TabExporter.records(tabs: tabs, allTabs: scanner.tabs, clusters: clusterer.clusters,
+                                          history: TabHistoryStore.load())
+        let text = TabExporter.render(records, format: format, clusters: clusterer.clusters, exportedAt: Date())
         TabExporter.save(text, format: format, suggestedName: name)
+    }
+
+    /// Exports the live tabs that the cluster view assigns to `cluster`, matched by cluster id.
+    private func runClusterExport(_ cluster: TabCluster, format: ExportFormat) {
+        let owners = ClusterResolver.clusterByTabID(clusters: clusterer.clusters, liveTabs: scanner.tabs)
+        runExport(scanner.tabs.filter { owners[$0.id]?.id == cluster.id }, format: format, name: "TabPilot-cluster")
     }
     @State private var showSettings = false
     /// URLs selected for export. Selection is by URL, so duplicate copies are selected together and
@@ -1794,10 +1861,7 @@ struct ContentView: View {
                         ForEach(clusterer.clusters, id: \.id) { cluster in
                             Menu("Cluster: \(cluster.name)") {
                                 ForEach(ExportFormat.allCases, id: \.self) { format in
-                                    Button(format.title) {
-                                        runExport(scanner.tabs.filter { clusterLabels[$0.url] == cluster.name },
-                                                  format: format, name: "TabPilot-cluster")
-                                    }
+                                    Button(format.title) { runClusterExport(cluster, format: format) }
                                 }
                             }
                         }
