@@ -2,6 +2,8 @@
 // Day 11 · daily-macwidgets · 2026-02-25
 
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import Network
 import Security
 
@@ -883,6 +885,253 @@ enum ClusterResolver {
     }
 }
 
+// MARK: - Export
+
+enum ExportFormat: CaseIterable {
+    case markdown, json, csv, bookmarks
+
+    var title: String {
+        switch self {
+        case .markdown: return "Markdown"
+        case .json: return "JSON"
+        case .csv: return "CSV"
+        case .bookmarks: return "Bookmarks HTML"
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .markdown: return "md"
+        case .json: return "json"
+        case .csv: return "csv"
+        case .bookmarks: return "html"
+        }
+    }
+}
+
+/// One exported tab. Every field is always written, using null or empty values when unknown.
+struct ExportRecord: Codable, Equatable {
+    var title: String
+    var url: String
+    var window: Int
+    var tab: Int
+    var cluster: String?
+    var duplicate: Bool
+    var firstSeen: Date?
+    var lastSeen: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case title, url, window, tab, cluster, duplicate, firstSeen, lastSeen
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(title, forKey: .title)
+        try c.encode(url, forKey: .url)
+        try c.encode(window, forKey: .window)
+        try c.encode(tab, forKey: .tab)
+        try c.encode(cluster, forKey: .cluster)
+        try c.encode(duplicate, forKey: .duplicate)
+        try c.encode(firstSeen, forKey: .firstSeen)
+        try c.encode(lastSeen, forKey: .lastSeen)
+    }
+}
+
+/// Pure serialization for exports. Nothing leaves the machine; callers write the result to a file the user picks.
+enum TabExporter {
+    static func records(tabs: [SafariTab], clusterLabels: [String: String], history: TabHistory) -> [ExportRecord] {
+        var openCopies: [String: Int] = [:]
+        for tab in tabs { openCopies[tab.url, default: 0] += 1 }
+        return tabs
+            .sorted { ($0.windowIndex, $0.tabIndex) < ($1.windowIndex, $1.tabIndex) }
+            .map { tab in
+                ExportRecord(
+                    title: tab.title,
+                    url: tab.url,
+                    window: tab.windowIndex,
+                    tab: tab.tabIndex,
+                    cluster: clusterLabels[tab.url],
+                    duplicate: (openCopies[tab.url] ?? 0) > 1,
+                    firstSeen: history.firstSeen[tab.url],
+                    lastSeen: history.lastSeen[tab.url]
+                )
+            }
+    }
+
+    static func render(_ records: [ExportRecord], format: ExportFormat, exportedAt: Date) -> String {
+        switch format {
+        case .markdown: return markdown(records, exportedAt: exportedAt)
+        case .json: return json(records, exportedAt: exportedAt)
+        case .csv: return csv(records)
+        case .bookmarks: return bookmarks(records, exportedAt: exportedAt)
+        }
+    }
+
+    /// Groups by cluster when any record has one, otherwise by window. Keeps first-seen order.
+    static func grouped(_ records: [ExportRecord]) -> [(title: String, records: [ExportRecord])] {
+        let hasClusters = records.contains { $0.cluster != nil }
+        var order: [String] = []
+        var buckets: [String: [ExportRecord]] = [:]
+        for record in records {
+            let key = hasClusters ? (record.cluster ?? "Not clustered") : "Window \(record.window)"
+            if buckets[key] == nil { order.append(key) }
+            buckets[key, default: []].append(record)
+        }
+        return order.map { (title: $0, records: buckets[$0] ?? []) }
+    }
+
+    static func markdown(_ records: [ExportRecord], exportedAt: Date) -> String {
+        var out = "# TabPilot export\n\nExported \(isoString(exportedAt)) · \(records.count) tabs\n"
+        for group in grouped(records) {
+            out += "\n## \(escapeMarkdownText(group.title))\n\n"
+            for r in group.records {
+                var line = "- [\(escapeMarkdownText(oneLine(r.title.isEmpty ? r.url : r.title)))](\(escapeMarkdownURL(r.url)))"
+                line += " — window \(r.window), tab \(r.tab)"
+                if let first = r.firstSeen { line += ", first seen \(isoString(first))" }
+                if r.duplicate { line += ", duplicate" }
+                out += line + "\n"
+            }
+        }
+        return out
+    }
+
+    static func json(_ records: [ExportRecord], exportedAt: Date) -> String {
+        struct Envelope: Encodable {
+            /// Versioned schema so external tools can detect format changes.
+            let schema = "tabpilot.tabs"
+            let schemaVersion = 1
+            let exportedAt: Date
+            let tabCount: Int
+            let tabs: [ExportRecord]
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let envelope = Envelope(exportedAt: exportedAt, tabCount: records.count, tabs: records)
+        guard let data = try? encoder.encode(envelope) else { return "{}" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static let csvHeader = "title,url,window,tab,cluster,duplicate,first_seen,last_seen"
+
+    static func csv(_ records: [ExportRecord]) -> String {
+        let rows = records.map { r in
+            [
+                csvField(r.title),
+                csvField(r.url),
+                String(r.window),
+                String(r.tab),
+                csvField(r.cluster ?? ""),
+                r.duplicate ? "true" : "false",
+                r.firstSeen.map(isoString) ?? "",
+                r.lastSeen.map(isoString) ?? "",
+            ].joined(separator: ",")
+        }
+        return ([csvHeader] + rows).joined(separator: "\r\n") + "\r\n"
+    }
+
+    /// RFC 4180 quoting. Values starting with a spreadsheet formula character get a leading apostrophe,
+    /// so a title such as "=HYPERLINK(...)" is shown as text when the CSV is opened in a spreadsheet.
+    static func csvField(_ value: String) -> String {
+        var v = value
+        if let first = v.first, "=+-@\t\r".contains(first) {
+            v = "'" + v
+        }
+        // Compare unicode scalars: "\r\n" is a single Character in Swift, so Character checks miss a bare "\n".
+        let needsQuoting = v.unicodeScalars.contains { [",", "\"", "\r", "\n"].contains($0) }
+        guard needsQuoting else { return v }
+        return "\"" + v.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    static func bookmarks(_ records: [ExportRecord], exportedAt: Date) -> String {
+        var out = """
+        <!DOCTYPE NETSCAPE-Bookmark-file-1>
+        <!-- This is an automatically generated file. Created by TabPilot. -->
+        <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
+        <TITLE>TabPilot Export</TITLE>
+        <H1>TabPilot Export</H1>
+        <DL><p>
+
+        """
+        for group in grouped(records) {
+            out += "    <DT><H3 ADD_DATE=\"\(epochSeconds(exportedAt))\">\(escapeHTML(group.title))</H3>\n"
+            out += "    <DL><p>\n"
+            for r in group.records {
+                let text = r.title.isEmpty ? r.url : r.title
+                let added = epochSeconds(r.firstSeen ?? exportedAt)
+                out += "        <DT><A HREF=\"\(escapeHTML(r.url))\" ADD_DATE=\"\(added)\">\(escapeHTML(oneLine(text)))</A>\n"
+            }
+            out += "    </DL><p>\n"
+        }
+        out += "</DL><p>\n"
+        return out
+    }
+
+    static func escapeHTML(_ value: String) -> String {
+        var out = ""
+        for ch in value {
+            switch ch {
+            case "&": out += "&amp;"
+            case "<": out += "&lt;"
+            case ">": out += "&gt;"
+            case "\"": out += "&quot;"
+            case "'": out += "&#39;"
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    static func escapeMarkdownText(_ value: String) -> String {
+        var out = ""
+        for ch in value {
+            if "\\`*_[]<>".contains(ch) { out.append("\\") }
+            out.append(ch)
+        }
+        return out
+    }
+
+    /// Percent-encodes characters that would end a Markdown link destination early.
+    static func escapeMarkdownURL(_ value: String) -> String {
+        value.replacingOccurrences(of: " ", with: "%20")
+            .replacingOccurrences(of: "(", with: "%28")
+            .replacingOccurrences(of: ")", with: "%29")
+            .replacingOccurrences(of: "<", with: "%3C")
+            .replacingOccurrences(of: ">", with: "%3E")
+    }
+
+    static func oneLine(_ value: String) -> String {
+        value.components(separatedBy: .newlines).joined(separator: " ")
+    }
+
+    static func isoString(_ date: Date) -> String {
+        ISO8601DateFormatter().string(from: date)
+    }
+
+    static func epochSeconds(_ date: Date) -> Int {
+        Int(date.timeIntervalSince1970)
+    }
+
+    /// Shows the native save panel and writes the file. Returns the saved URL, or nil if cancelled.
+    @discardableResult
+    static func save(_ text: String, format: ExportFormat, suggestedName: String) -> URL? {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(suggestedName).\(format.fileExtension)"
+        panel.canCreateDirectories = true
+        if let type = UTType(filenameExtension: format.fileExtension) {
+            panel.allowedContentTypes = [type]
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
+        }
+    }
+}
+
 // MARK: - Views
 
 struct TabCountBadge: View {
@@ -1063,6 +1312,8 @@ struct DomainGroupView: View {
     let domain: String
     let tabs: [SafariTab]
     let duplicateURLs: Set<String>
+    let selectedURLs: Set<String>
+    let onToggleSelect: (SafariTab) -> Void
     let onSwitch: (SafariTab) -> Void
     let onClose: (SafariTab) -> Void
 
@@ -1100,6 +1351,11 @@ struct DomainGroupView: View {
                         onClose: { onClose(tab) }
                     )
                     .padding(.leading, 12)
+                    .contextMenu {
+                        Button(selectedURLs.contains(tab.url) ? "Remove from Export Selection" : "Add to Export Selection") {
+                            onToggleSelect(tab)
+                        }
+                    }
                 }
             }
         }
@@ -1110,6 +1366,8 @@ struct ClusterGroupView: View {
     let cluster: TabCluster
     let tabs: [SafariTab]
     let duplicateURLs: Set<String>
+    let selectedURLs: Set<String>
+    let onToggleSelect: (SafariTab) -> Void
     let onSwitch: (SafariTab) -> Void
     let onClose: (SafariTab) -> Void
 
@@ -1156,6 +1414,11 @@ struct ClusterGroupView: View {
                         onClose: { onClose(tab) }
                     )
                     .padding(.leading, 12)
+                    .contextMenu {
+                        Button(selectedURLs.contains(tab.url) ? "Remove from Export Selection" : "Add to Export Selection") {
+                            onToggleSelect(tab)
+                        }
+                    }
                 }
             }
         }
@@ -1176,7 +1439,36 @@ struct ContentView: View {
     @State private var showNLResponse = true
     @AppStorage("appHeight") private var appHeight: Double = 480
     @AppStorage("appWidth") private var appWidth: Double = 420
+
+    /// URL → cluster name, from the same resolution the cluster view uses.
+    private var clusterLabels: [String: String] {
+        let resolved = ClusterResolver.resolve(clusters: clusterer.clusters, liveTabs: scanner.tabs)
+        var labels: [String: String] = [:]
+        for cluster in clusterer.clusters {
+            for tab in resolved.clusters[cluster.id] ?? [] {
+                labels[tab.url] = cluster.name
+            }
+        }
+        return labels
+    }
+
+    private func toggleSelection(_ tab: SafariTab) {
+        if exportSelection.contains(tab.url) {
+            exportSelection.remove(tab.url)
+        } else {
+            exportSelection.insert(tab.url)
+        }
+    }
+
+    private func runExport(_ tabs: [SafariTab], format: ExportFormat, name: String) {
+        let records = TabExporter.records(tabs: tabs, clusterLabels: clusterLabels, history: TabHistoryStore.load())
+        let text = TabExporter.render(records, format: format, exportedAt: Date())
+        TabExporter.save(text, format: format, suggestedName: name)
+    }
     @State private var showSettings = false
+    /// URLs selected for export. Selection is by URL, so duplicate copies are selected together and
+    /// the selection survives tabs being reordered.
+    @State private var exportSelection = Set<String>()
 
     enum BulkCloseAction {
         case stale, duplicates
@@ -1395,6 +1687,8 @@ struct ContentView: View {
                                         cluster: cluster,
                                         tabs: clusterTabs,
                                         duplicateURLs: scanner.duplicateURLs,
+                                        selectedURLs: exportSelection,
+                                        onToggleSelect: { toggleSelection($0) },
                                         onSwitch: { scanner.switchToTab($0) },
                                         onClose: { scanner.closeTab($0) }
                                     )
@@ -1409,6 +1703,8 @@ struct ContentView: View {
                                     domain: domain,
                                     tabs: tabs,
                                     duplicateURLs: scanner.duplicateURLs,
+                                    selectedURLs: exportSelection,
+                                    onToggleSelect: { toggleSelection($0) },
                                     onSwitch: { scanner.switchToTab($0) },
                                     onClose: { scanner.closeTab($0) }
                                 )
@@ -1469,6 +1765,53 @@ struct ContentView: View {
                     }
 
                     Spacer()
+
+                    // Export
+                    Menu {
+                        Menu("All tabs") {
+                            ForEach(ExportFormat.allCases, id: \.self) { format in
+                                Button(format.title) { runExport(scanner.tabs, format: format, name: "TabPilot-all") }
+                            }
+                        }
+                        if !filteredTabs.isEmpty {
+                            Menu("Current view") {
+                                ForEach(ExportFormat.allCases, id: \.self) { format in
+                                    Button(format.title) { runExport(filteredTabs, format: format, name: "TabPilot-view") }
+                                }
+                            }
+                        }
+                        if !exportSelection.isEmpty {
+                            Menu("Selected tabs (\(exportSelection.count) URLs)") {
+                                ForEach(ExportFormat.allCases, id: \.self) { format in
+                                    Button(format.title) {
+                                        runExport(scanner.tabs.filter { exportSelection.contains($0.url) },
+                                                  format: format, name: "TabPilot-selected")
+                                    }
+                                }
+                            }
+                            Button("Clear Export Selection") { exportSelection = [] }
+                        }
+                        ForEach(clusterer.clusters, id: \.id) { cluster in
+                            Menu("Cluster: \(cluster.name)") {
+                                ForEach(ExportFormat.allCases, id: \.self) { format in
+                                    Button(format.title) {
+                                        runExport(scanner.tabs.filter { clusterLabels[$0.url] == cluster.name },
+                                                  format: format, name: "TabPilot-cluster")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Text("Export")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(TPTheme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(TPTheme.border)
+                            .clipShape(Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
 
                     // Cluster button
                     Button(action: {

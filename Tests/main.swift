@@ -1,4 +1,4 @@
-// Unit tests for the pure cluster logic in TabPilot.swift.
+// Unit tests for the pure cluster and export logic in TabPilot.swift.
 // Uses synthetic tabs only. Run with Tests/run-tests.sh.
 import Foundation
 import SwiftUI
@@ -18,6 +18,12 @@ func check(_ condition: Bool, _ name: String, line: Int = #line) {
 func tab(_ url: String, _ window: Int = 1, _ index: Int = 1) -> SafariTab {
     SafariTab(id: "\(window)-\(index)", url: url, title: "Title \(url)",
               windowIndex: window, tabIndex: index, firstSeen: Date(timeIntervalSince1970: 0))
+}
+
+/// Export tab with an explicit title. Separate from `tab` so export tests can control titles.
+func etab(_ url: String, title: String, window: Int = 1, index: Int = 1) -> SafariTab {
+    SafariTab(id: "\(window)-\(index)", url: url, title: title, windowIndex: window, tabIndex: index,
+              firstSeen: Date(timeIntervalSince1970: 1_700_000_000))
 }
 
 func cluster(_ id: String, _ urls: [String]) -> TabCluster {
@@ -92,6 +98,93 @@ check(r5.unclustered.map { $0.id } == ["1-2"], "unclaimed duplicate copy is uncl
 // Empty inputs.
 check(ClusterResolver.resolve(clusters: [], liveTabs: snapshot).unclustered.count == snapshot.count, "no clusters: everything unclustered")
 check(ClusterResolver.resolve(clusters: clustersFromSnapshot, liveTabs: []).clusters["cluster-0"]?.isEmpty == true, "no live tabs: clusters empty")
+
+// MARK: - Export: CSV field escaping
+
+check(TabExporter.csvField("plain") == "plain", "plain text is unquoted")
+check(TabExporter.csvField("a,b") == "\"a,b\"", "commas force quoting")
+check(TabExporter.csvField("say \"hi\"") == "\"say \"\"hi\"\"\"", "quotes are doubled")
+check(TabExporter.csvField("line1\nline2") == "\"line1\nline2\"", "newlines force quoting")
+check(TabExporter.csvField("=HYPERLINK(\"x\")").contains("'=HYPERLINK"), "formula-leading values are neutralised")
+check(TabExporter.csvField("-5 apples") == "'-5 apples", "leading minus is neutralised (spreadsheet safety)")
+check(TabExporter.csvField("日本語 🎉") == "日本語 🎉", "unicode passes through unquoted")
+
+// MARK: - Export: HTML and Markdown escaping
+
+check(TabExporter.escapeHTML("<a href=\"x\">'&'</a>") == "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;",
+      "HTML special characters are escaped")
+check(TabExporter.escapeMarkdownText("[x]*_y_`") == "\\[x\\]\\*\\_y\\_\\`", "markdown text metacharacters are escaped")
+check(TabExporter.escapeMarkdownURL("https://e.x/a b(c)") == "https://e.x/a%20b%28c%29", "markdown URL parens and spaces are encoded")
+
+// MARK: - Export: records
+
+let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+let history = TabHistory(firstSeen: ["https://dup.example/": t0], lastSeen: ["https://dup.example/": t0.addingTimeInterval(60)])
+let exportTabs = [
+    etab("https://dup.example/", title: "Dup second", window: 2, index: 1),
+    etab("https://dup.example/", title: "Dup first", window: 1, index: 3),
+    etab("https://solo.example/", title: "Solo", window: 1, index: 1),
+]
+let records = TabExporter.records(tabs: exportTabs, clusterLabels: ["https://dup.example/": "Research"], history: history)
+check(records.count == 3, "every tab instance is exported, including duplicates")
+check(records.map { "\($0.window)-\($0.tab)" } == ["1-1", "1-3", "2-1"], "records are sorted by window then tab position")
+check(records.filter { $0.url == "https://dup.example/" }.allSatisfy { $0.duplicate }, "duplicate URLs are flagged")
+check(!records[0].duplicate, "unique URLs are not flagged")
+check(records[1].cluster == "Research" && records[0].cluster == nil, "cluster labels attach by URL")
+check(records[1].firstSeen == t0 && records[1].lastSeen == t0.addingTimeInterval(60), "history timestamps are attached")
+check(records[0].firstSeen == nil, "unknown timestamps stay empty")
+
+// MARK: - Export: CSV
+
+let csv = TabExporter.csv(records)
+let csvLines = csv.components(separatedBy: "\r\n").filter { !$0.isEmpty }
+check(csvLines.first == TabExporter.csvHeader, "CSV starts with the header")
+check(csvLines.count == records.count + 1, "CSV has one row per tab instance")
+check(csvLines.dropFirst().allSatisfy { $0.components(separatedBy: ",").count >= 8 }, "every CSV row has all columns")
+
+// MARK: - Export: JSON
+
+let json = TabExporter.json(records, exportedAt: t0)
+let object = try! JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+check(object["schema"] as? String == "tabpilot.tabs" && object["schemaVersion"] as? Int == 1, "JSON carries a schema name and version")
+check(object["tabCount"] as? Int == 3, "JSON tabCount matches")
+let tabsJSON = object["tabs"] as! [[String: Any]]
+let requiredKeys: Set<String> = ["title", "url", "window", "tab", "cluster", "duplicate", "firstSeen", "lastSeen"]
+check(tabsJSON.allSatisfy { Set($0.keys) == requiredKeys }, "every JSON record has all fields (nulls included)")
+check(tabsJSON[0]["cluster"] is NSNull && tabsJSON[0]["firstSeen"] is NSNull, "unknown values are JSON null")
+check(tabsJSON[1]["cluster"] as? String == "Research", "JSON carries the cluster name")
+
+// JSON escaping and Unicode
+let uni = [etab("https://u.example/\u{1F389}", title: "Quote \"x\" \\ tab\tnew\nline 日本語 🎉")]
+let uniJSON = TabExporter.json(TabExporter.records(tabs: uni, clusterLabels: [:], history: TabHistory(firstSeen: [:], lastSeen: [:])), exportedAt: t0)
+let uniObject = try! JSONSerialization.jsonObject(with: Data(uniJSON.utf8)) as! [String: Any]
+let uniRecord = (uniObject["tabs"] as! [[String: Any]])[0]
+check(uniRecord["title"] as? String == "Quote \"x\" \\ tab\tnew\nline 日本語 🎉", "JSON round-trips quotes, control characters and Unicode")
+check(uniRecord["url"] as? String == "https://u.example/\u{1F389}", "JSON round-trips emoji in URLs")
+
+// MARK: - Export: Markdown
+
+let md = TabExporter.markdown(records, exportedAt: t0)
+check(md.contains("## Research") && md.contains("## Not clustered"), "markdown groups by cluster")
+check(md.components(separatedBy: "](https://dup.example/)").count - 1 == 2, "duplicate copies both appear in markdown")
+check(md.contains("duplicate"), "markdown marks duplicates")
+
+// MARK: - Export: Bookmarks HTML
+
+let html = TabExporter.bookmarks(TabExporter.records(tabs: [etab("https://dup.example/", title: "A & <B>"), etab("https://dup.example/", title: "A & <B>", window: 2)],
+                                                      clusterLabels: [:], history: history), exportedAt: t0)
+check(html.hasPrefix("<!DOCTYPE NETSCAPE-Bookmark-file-1>"), "bookmarks file has the Netscape header")
+check(html.components(separatedBy: "HREF=\"https://dup.example/\"").count - 1 == 2, "bookmarks keep duplicate entries")
+check(html.contains("A &amp; &lt;B&gt;") && !html.contains("A & <B>"), "bookmark titles are HTML-escaped")
+check(html.contains("<H3 ADD_DATE=\"1700000000\">Window 1</H3>"), "bookmark folders use the window when no cluster is set")
+
+// Grouping keeps first-seen order
+let grouped = TabExporter.grouped(records)
+check(grouped.map { $0.title } == ["Not clustered", "Research"], "groups keep first-seen order")
+
+// Render dispatch returns the same format as the direct calls
+check(TabExporter.render(records, format: .csv, exportedAt: t0) == TabExporter.csv(records), "render dispatches to CSV")
+check(TabExporter.render(records, format: .json, exportedAt: t0) == TabExporter.json(records, exportedAt: t0), "render dispatches to JSON")
 
 print("Passed: \(passed), Failed: \(failed)")
 exit(failed == 0 ? 0 : 1)
