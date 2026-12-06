@@ -1337,7 +1337,9 @@ struct ContentView: View {
                             .foregroundStyle(TPTheme.textSecondary.opacity(0.6))
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 120)
+                // Fill the content area so the header stays at the top and the footer at the bottom.
+                // Without a flexible height, the fixed-size popover centers its contents.
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(20)
             } else {
                 ScrollView {
