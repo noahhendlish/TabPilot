@@ -974,8 +974,9 @@ enum TabExporter {
     /// over it, so an exported subset keeps the same cluster assignment the cluster view shows.
     static func records(tabs: [SafariTab], allTabs: [SafariTab], clusters: [TabCluster], history: TabHistory) -> [ExportRecord] {
         let owners = ClusterResolver.clusterByTabID(clusters: clusters, liveTabs: allTabs)
+        // "duplicate" means another open tab has the same URL, whether or not that tab is exported.
         var openCopies: [String: Int] = [:]
-        for tab in tabs { openCopies[tab.url, default: 0] += 1 }
+        for tab in allTabs { openCopies[tab.url, default: 0] += 1 }
         return tabs
             .sorted { ($0.windowIndex, $0.tabIndex) < ($1.windowIndex, $1.tabIndex) }
             .map { tab in
@@ -1522,7 +1523,7 @@ struct ContentView: View {
 
     private func runExport(_ tabs: [SafariTab], format: ExportFormat, name: String) {
         let records = TabExporter.records(tabs: tabs, allTabs: scanner.tabs, clusters: clusterer.clusters,
-                                          history: TabHistoryStore.load())
+                                          history: scanner.history)
         let text = TabExporter.render(records, format: format, clusters: clusterer.clusters, exportedAt: Date())
         TabExporter.save(text, format: format, suggestedName: name)
     }

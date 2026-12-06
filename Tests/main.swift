@@ -159,7 +159,7 @@ check(perInstance.first { $0.url == "https://solo.example/" }?.clusterId == nil,
 let subset = TabExporter.records(tabs: [exportTabs[1]], allTabs: exportTabs, clusters: [research], history: history)
 check(subset.count == 1 && subset[0].clusterId == nil, "subset keeps the assignment resolved from the full list")
 let subsetClaimed = TabExporter.records(tabs: [exportTabs[0]], allTabs: exportTabs, clusters: [research], history: history)
-check(subsetClaimed[0].clusterId == "c-research" && !subsetClaimed[0].duplicate, "claimed copy keeps its cluster when exported alone")
+check(subsetClaimed[0].clusterId == "c-research" && subsetClaimed[0].duplicate, "claimed copy keeps its cluster and duplicate flag when exported alone")
 
 // Grouping by id: two clusters sharing a name stay separate, unclustered goes last
 let groupedSameName = TabExporter.grouped(perInstance)
@@ -232,6 +232,11 @@ check(htmlPlain.contains("<H3 ADD_DATE=\"1700000000\">Window 1</H3>"), "bookmark
 check(TabExporter.render(records, format: .csv, clusters: [research], exportedAt: t0) == TabExporter.csv(records), "render dispatches to CSV")
 check(TabExporter.render(records, format: .json, clusters: [research], exportedAt: t0) == TabExporter.json(records, clusters: [research], exportedAt: t0),
       "render dispatches to JSON")
+
+// A single exported copy of a URL that is open twice is still flagged as a duplicate.
+let exportDupLive = [etab("https://two.example/", title: "A", window: 1, index: 1), etab("https://two.example/", title: "B", window: 1, index: 2)]
+let oneCopy = TabExporter.records(tabs: [exportDupLive[1]], allTabs: exportDupLive, clusters: [], history: TabHistory(firstSeen: [:], lastSeen: [:]))
+check(oneCopy.count == 1 && oneCopy[0].duplicate, "duplicate flag counts copies outside the exported subset")
 
 print("Passed: \(passed), Failed: \(failed)")
 exit(failed == 0 ? 0 : 1)
